@@ -1681,13 +1681,14 @@ table.pd-totals tr + tr td{ border-top:1px solid var(--pd-rule); }
             </div>
             <div style="flex:1;min-width:140px;">
               <label for="qNewItemCategory" style="margin-bottom:4px;">Category</label>
-              <select id="qNewItemCategory"></select>
+              <select id="qNewItemCategory" onchange="qSyncMoveBtn()"></select>
             </div>
             <div style="flex:1;min-width:120px;">
               <label for="qNewItemPrice" style="margin-bottom:4px;">Unit Price</label>
               <input type="text" id="qNewItemPrice" placeholder="e.g. 310.00">
             </div>
             <button class="btn btn-ghost" id="qSaveItemBtn" onclick="addCatalogItem()">+ Save Item</button>
+            <button class="btn btn-ghost" id="qMoveBtn" style="display:none;" onclick="addCatalogItem('move')" title="Puts the item in the new category and removes it from the old one">➜ Move (remove from old category)</button>
             <button class="btn btn-ghost" id="qSaveNewBtn" style="display:none;" onclick="addCatalogItem(true)" title="Adds this as a separate item and leaves the original where it is">+ Save as New (keep original)</button>
           </div>
           <div style="margin-top:10px;">
@@ -6168,13 +6169,20 @@ function deleteCategory(name){
 }
 // click an item → its details go into the form so the price / category can be changed
 let qEditingItem = null;   // the item being changed (its old category + name)
+function qSyncMoveBtn(){
+  const mb = document.getElementById('qMoveBtn'); if(!mb) return;
+  const changed = qEditingItem && (qEditingItem.category || '').trim().toLowerCase() !== (document.getElementById('qNewItemCategory').value || '').trim().toLowerCase();
+  mb.style.display = changed ? '' : 'none';
+  const b = document.getElementById('qSaveItemBtn');
+  if(qEditingItem) b.textContent = changed ? '+ Save in new category (keep original)' : '✓ Update Item';
+}
 function editCatalogItem(name, category){
   const it = loadItemsCatalog().find(i => i.name === name && (i.category || '').trim() === (category || '').trim()) || loadItemsCatalog().find(i => i.name === name); if(!it) return;
   qEditingItem = { name: it.name, category: (it.category || '').trim() };
   document.getElementById('qNewItemName').value = it.name;
   document.getElementById('qNewItemCategory').value = (it.category || '').trim();
   document.getElementById('qNewItemPrice').value = it.price ? Number(it.price).toFixed(2) : '';
-  document.getElementById('qSaveItemBtn').textContent = '✓ Update Item (replaces original)'; document.getElementById('qSaveNewBtn').style.display = '';
+  document.getElementById('qSaveItemBtn').textContent = '✓ Update Item'; document.getElementById('qSaveNewBtn').style.display = ''; qSyncMoveBtn();
   const pr = document.getElementById('qNewItemPrice'); pr.focus(); pr.select();
 }
 function refreshCategorySelect(){
@@ -6227,7 +6235,8 @@ function renderCatalogList(){
   refreshUnitSelects();
 }
 
-function addCatalogItem(asNew){
+function addCatalogItem(mode){
+  const asNew = mode === true, asMove = mode === 'move';
   const nameEl = document.getElementById('qNewItemName');
   const priceEl = document.getElementById('qNewItemPrice');
   const categoryEl = document.getElementById('qNewItemCategory');
@@ -6238,10 +6247,13 @@ function addCatalogItem(asNew){
   if(isNaN(price) || price < 0){ alert('Enter a valid unit price.'); return; }
   let catalog = loadItemsCatalog();
   const target = itemIdKey({ name, category });
-  if(asNew) qEditingItem = null;                      // "Save as New": the original item (e.g. in Drip Box) is NEVER touched
-  if(qEditingItem){                                   // changing an existing item: take the old one out first
+  if(asNew) qEditingItem = null;                      // "Save as New": the original item is NEVER touched
+  if(qEditingItem){
     const old = itemIdKey(qEditingItem);
-    if(old !== target) catalog = catalog.filter(i => itemIdKey(i) !== old);
+    const catChanged = (qEditingItem.category || '').trim().toLowerCase() !== category.trim().toLowerCase();
+    // category changed (e.g. Ethiopia → Drip Box): the original STAYS, unless "Move" was pressed.
+    // only a rename / price change in the same category replaces the original.
+    if(old !== target && (!catChanged || asMove)) catalog = catalog.filter(i => itemIdKey(i) !== old);
   }
   const existingIdx = catalog.findIndex(i => itemIdKey(i) === target);   // same name in the SAME category only
   if(existingIdx >= 0){ catalog[existingIdx].name = name; catalog[existingIdx].price = price; catalog[existingIdx].category = category; }
@@ -6252,6 +6264,7 @@ function addCatalogItem(asNew){
   priceEl.value = '';
   document.getElementById('qSaveItemBtn').textContent = '+ Save Item';
   document.getElementById('qSaveNewBtn').style.display = 'none';
+  const mb = document.getElementById('qMoveBtn'); if(mb) mb.style.display = 'none';
   renderCatalogList();
 }
 
@@ -6263,8 +6276,26 @@ function removeCatalogItem(name, category){
   renderCatalogList();
 }
 
-function refreshItemsDatalist(){
+function uniqueItemNames(list){ const seen = {}; return list.filter(i => { const k = String(i.name || '').trim().toLowerCase(); if(seen[k]) return false; seen[k] = 1; return true; }); }
+// when an item name is typed/picked on a row: fill the price from the chosen category (never guess between two categories)
+function rowPickItem(tr, descEl, priceEl, afterFn){
+  const catSel = tr.querySelector('.q-row-category');
   const catalog = loadItemsCatalog();
+  const nm = descEl.value.trim().toLowerCase(), chosen = (catSel.value || '').trim().toLowerCase();
+  const same = catalog.filter(i => i.name.toLowerCase() === nm);
+  let match = null;
+  if(chosen) match = same.find(i => (i.category || '').trim().toLowerCase() === chosen) || null;
+  else if(same.length === 1) match = same[0];
+  else if(same.length > 1 && new Set(same.map(i => Number(i.price))).size === 1) match = same[0];   // same price everywhere → safe
+  if(match){
+    priceEl.value = match.price;
+    const cat = (match.category || '').trim();
+    if(!chosen && cat && catSel.value !== cat){ catSel.value = cat; updateRowItemsDatalist(tr); }
+  }
+  if(afterFn) afterFn();
+}
+function refreshItemsDatalist(){
+  const catalog = uniqueItemNames(loadItemsCatalog());
   document.getElementById('qItemsDatalist').innerHTML = catalog.map(i => `<option value="${escapeHTML(i.name)}">`).join('');
   const categories = allCategories();
   document.getElementById('qCategoryDatalist').innerHTML = categories.map(c => `<option value="${escapeHTML(c)}">`).join('');
@@ -6332,21 +6363,8 @@ function addQuotationRow(prefillName, prefillPrice){
   categorySelect.addEventListener('change', () => {
     updateRowItemsDatalist(tr);
   });
-  descInput.addEventListener('input', () => {
-    const catalog = loadItemsCatalog();
-    const nm = descInput.value.trim().toLowerCase(), chosen = (categorySelect.value || '').trim().toLowerCase();
-    const same = catalog.filter(i => i.name.toLowerCase() === nm);
-    const match = (chosen && same.find(i => (i.category || '').trim().toLowerCase() === chosen)) || same[0];
-    if(match){
-      priceInput.value = match.price;
-      const cat = (match.category || '').trim();
-      if(cat && categorySelect.value !== cat){
-        categorySelect.value = cat;
-        updateRowItemsDatalist(tr);
-      }
-    }
-    updateQuotationRunningTotal();
-  });
+  descInput.addEventListener('input', () => rowPickItem(tr, descInput, priceInput, updateQuotationRunningTotal));
+  categorySelect.addEventListener('change', () => rowPickItem(tr, descInput, priceInput, updateQuotationRunningTotal));
   qtyInput.addEventListener('input', updateQuotationRunningTotal);
   priceInput.addEventListener('input', updateQuotationRunningTotal);
   updateQuotationRunningTotal();
@@ -6365,12 +6383,12 @@ function updateRowItemsDatalist(tr){
   const categorySelect = tr.querySelector('.q-row-category');
   const datalistEl = tr.querySelector('datalist');
   const cat = categorySelect.value;
-  const filtered = cat ? catalog.filter(i => (i.category || '').trim() === cat) : catalog;
+  const filtered = cat ? catalog.filter(i => (i.category || '').trim() === cat) : uniqueItemNames(catalog);
   datalistEl.innerHTML = filtered.map(i => `<option value="${escapeHTML(i.name)}">`).join('');
 }
 
 function refreshAllRowCategoryFilters(){
-  document.querySelectorAll('#qRowsBody tr').forEach(tr => {
+  document.querySelectorAll('#qRowsBody tr, #dnRowsBody tr').forEach(tr => {
     const categorySelect = tr.querySelector('.q-row-category');
     if(!categorySelect) return;
     populateRowCategorySelect(categorySelect);
@@ -7182,7 +7200,8 @@ function addDnRow(r){
   r = r || {};
   const id = 'dnDl' + (++dnRowN);
   const tr = document.createElement('tr');
-  tr.innerHTML = `<td class="act"><input type="text" class="dn-desc" list="qItemsDatalist" placeholder="Start typing or pick a saved item" value="${escapeAttr(r.desc || '')}"></td>
+  const dlId = 'dnItemsDatalist_row' + dnRowN;
+  tr.innerHTML = `<td class="act"><select class="q-row-category" style="width:100%;margin-bottom:4px;"></select><input type="text" class="dn-desc" list="${dlId}" placeholder="Start typing or pick a saved item" value="${escapeAttr(r.desc || '')}"><datalist id="${dlId}"></datalist></td>
     <td><select class="dn-unit" style="width:100%;">${unitOptionsHTML(r.unit || '')}</select></td>
     <td><input type="number" class="dn-qty" min="0" step="1" value="${escapeAttr(r.qty != null ? r.qty : 1)}"></td>
     <td class="amt"><input type="number" class="dn-price" step="0.01" placeholder="0.00" value="${escapeAttr(r.price != null ? r.price : '')}"></td>
@@ -7190,8 +7209,12 @@ function addDnRow(r){
     <td class="remove-cell"><button class="remove-btn" onclick="this.closest('tr').remove(); dnTotals();" title="Remove row">&times;</button></td>`;
   document.getElementById('dnRowsBody').appendChild(tr);
   if(!r.unit) tr.querySelector('.dn-unit').value = loadUnits()[0];
-  const d = tr.querySelector('.dn-desc'), p = tr.querySelector('.dn-price');
-  d.addEventListener('input', () => { const m = loadItemsCatalog().find(i => i.name.toLowerCase() === d.value.trim().toLowerCase()); if(m && m.price) p.value = m.price; dnTotals(); });
+  const d = tr.querySelector('.dn-desc'), p = tr.querySelector('.dn-price'), cs = tr.querySelector('.q-row-category');
+  populateRowCategorySelect(cs);
+  if(r.category) cs.value = r.category;
+  updateRowItemsDatalist(tr);
+  cs.addEventListener('change', () => { updateRowItemsDatalist(tr); rowPickItem(tr, d, p, dnTotals); });
+  d.addEventListener('input', () => rowPickItem(tr, d, p, dnTotals));
   tr.querySelectorAll('input').forEach(i => i.addEventListener('input', dnTotals));
   dnTotals();
 }
@@ -7297,7 +7320,7 @@ async function openDeliveryNote(id, download){
   fillDnForm(r); dnOpenedId = id;
   document.getElementById('dnPage').innerHTML = buildDeliveryNoteHTML(r);
   document.getElementById('dn-preview-shell').style.display = '';
-  document.getElementById('dnStatus').textContent = `Opened payslip — change anything and click Generate to save it again.`;
+  document.getElementById('dnStatus').textContent = `Opened delivery note — change anything and click Generate to save it again.`;
   renderDnHistory();
   if(download) await downloadDeliveryNotePDF(); else document.getElementById('mainTab-delivery').scrollIntoView({ behavior: 'smooth' });
 }
