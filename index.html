@@ -1294,6 +1294,7 @@ table.pd-totals tr + tr td{ border-top:1px solid var(--pd-rule); }
 
         <div class="actions-row" style="margin-top:14px;flex-wrap:wrap;">
           <button class="btn btn-gold" onclick="downloadAnalyticsPDF()">Download Pending Payments Report (PDF)</button>
+          <button class="btn btn-gold" onclick="downloadPendingByMonthPDF()">📅 Download Pending by Month (PDF)</button>
           <span id="analyticsPdfStatus" style="font-size:12px;color:var(--ink-soft);"></span>
         </div>
         <div class="actions-row" style="margin-top:10px;flex-wrap:wrap;">
@@ -4165,9 +4166,8 @@ function parseAnalyticsData(){
 
     const iso = dmyToISO(dateRaw);
     const amount = parseMoney(amountRaw);
-    // FIX: a credit (minus balance, e.g. a credit note) is kept as a minus amount so it
-    // reduces the customer's pending total; dust under AED 1 counts as 0 everywhere
-    const balClean = balanceDue === null ? null : (Math.abs(balanceDue) < BALANCE_DUE_EPSILON ? 0 : balanceDue);
+    // a minus balance counts as 0 pending; dust under AED 1 also counts as 0, the same everywhere
+    const balClean = balanceDue === null ? null : (balanceDue < BALANCE_DUE_EPSILON ? 0 : balanceDue);
     const status = balanceDue !== null
       ? (balClean > 0 ? 'Pending' : 'Paid')
       : normalizeStatus(statusRaw);
@@ -4180,8 +4180,8 @@ function parseAnalyticsData(){
     // no separate balance figure, so Pending = full amount, Paid = nothing owed.
     const pendingAmount = balanceDue !== null
       ? balClean
-      : (status === 'Pending' ? amount : 0);
-    const paidAmount = Math.max(amount - Math.max(pendingAmount, 0), 0);
+      : (status === 'Pending' ? Math.max(amount, 0) : 0);
+    const paidAmount = Math.max(amount - pendingAmount, 0);
 
     records.push({
       date: iso,
@@ -5009,44 +5009,8 @@ function buildAnalyticsReportBlocks(model){
       <div style="border:1px solid ${C.line};border-radius:12px;padding:10px 12px;background:#fff;">${growthSVG}</div></div>`);
   }
 
-  /* ---- 4. NEW: who is pending, month by month ---- */
-  const byMonth = {};
-  open.forEach(r => {
-    const m = byMonth[r.monthKey] = byMonth[r.monthKey] || {};
-    const c = m[r.customerKey] = m[r.customerKey] || { name: r.customer, amt: 0, inv: [] };
-    c.amt += r.pendingAmount; c.inv.push(r.invoice);
-  });
-  const monthKeys = Object.keys(byMonth).sort();
-  const monthIntro = H2('Who is pending — month by month', 'Unpaid invoices grouped by the month they were issued, oldest month first. Credit notes are shown in green.');
-  const shown = monthKeys.map(mk => {
-    const list = Object.values(byMonth[mk]).map(c => ({ ...c, amt: Math.round(c.amt * 100) / 100 })).filter(c => c.amt !== 0).sort((a, b) => b.amt - a.amt);
-    return { mk, list, total: list.reduce((s, c) => s + c.amt, 0) };
-  }).filter(x => x.list.length);
-  if(!shown.length){
-    blocks.push(`<div class="pdf-block">${monthIntro}<div style="${SANS}font-size:12.5px;color:${C.muted};">Nothing is pending — every invoice is paid. 🎉</div></div>`);
-  }
-  shown.forEach((x, mi) => {
-    const CH = 15;
-    for(let i = 0; i < x.list.length; i += CH){
-      const part = x.list.slice(i, i + CH), first = i === 0, last = i + CH >= x.list.length;
-      const bar = `<div style="display:flex;justify-content:space-between;align-items:baseline;background:${C.esp};color:#F6EEDD;border-radius:10px 10px 0 0;padding:10px 14px;">
-        <span style="${SERIF}font-size:15px;font-weight:600;">${escapeHTML(monthLabel(x.mk))}${first ? '' : ' <span style="font-size:11px;color:#CBBFAE;">(continued)</span>'}</span>
-        <span style="${SANS}font-size:11.5px;color:${C.gold2};font-weight:700;">AED ${fm(x.total)} · ${x.list.length} customer${x.list.length !== 1 ? 's' : ''}</span></div>`;
-      let rows = '';
-      part.forEach((c, j) => {
-        const refs = c.inv.slice(0, 4).map(escapeHTML).join(', ') + (c.inv.length > 4 ? ` +${c.inv.length - 4}` : '');
-        rows += `<tr style="${j % 2 ? `background:${C.cream2};` : ''}"><td style="${TD}width:28px;color:${C.muted};">${i + j + 1}</td>
-          <td style="${TD}font-weight:600;">${nm(c.name)}${c.amt < 0 ? ` <span style="font-size:10px;color:${C.green};font-weight:700;">CREDIT</span>` : ''}</td>
-          <td style="${TD}font-size:11px;color:${C.muted};">${refs}</td><td style="${TDR}">${money(c.amt, true)}</td></tr>`;
-      });
-      const foot = last ? `<tfoot><tr><td style="${TF}" colspan="3">Total for ${escapeHTML(monthLabel(x.mk))}</td><td style="${TFR}color:${C.red};">${fm(x.total)}</td></tr></tfoot>` : '';
-      blocks.push(`<div class="pdf-block">${mi === 0 && first ? monthIntro : ''}<div style="border:1px solid ${C.line};border-radius:10px;overflow:hidden;background:#fff;">${bar}<table style="width:100%;border-collapse:collapse;">
-        <thead><tr><th style="${TH}">#</th><th style="${TH}">Customer</th><th style="${TH}">Invoices</th><th style="${THR}">Pending (AED)</th></tr></thead><tbody>${rows}</tbody>${foot}</table></div></div>`);
-    }
-  });
-
-  /* ---- 5. pending by customer, with aging ---- */
-  const agingIntro = H2('Payment pending by customer — aging', 'How old each customer’s unpaid balance is. Days are counted from the due date (or the invoice date when there is none). Credit notes are taken off.');
+  /* ---- 4. pending by customer, with aging ---- */
+  const agingIntro = H2('Payment pending by customer — aging', 'How old each customer’s unpaid balance is. Days are counted from the due date (or the invoice date when there is none).');
   if(model.pendingByCustomer.length){
     const pos = BUCKETS.map(([k]) => Math.max(0, agingTot[k])), posSum = pos.reduce((a, b) => a + b, 0) || 1;
     const BC = ['#9BB89F', '#E3C27A', '#E0A15A', '#D9774A', C.red];
@@ -5070,7 +5034,7 @@ function buildAnalyticsReportBlocks(model){
     blocks.push(`<div class="pdf-block">${agingIntro}<div style="${SANS}font-size:12.5px;color:${C.muted};">No pending balances — everyone is fully paid up.</div></div>`);
   }
 
-  /* ---- 6. overdue follow-up (threshold set on screen) ---- */
+  /* ---- 5. overdue follow-up (threshold set on screen) ---- */
   const overdueThresholdDays = loadOverdueThreshold();
   const overdueRows = computeOverdueCustomers(model, overdueThresholdDays);
   if(overdueRows.length){
@@ -5089,7 +5053,7 @@ function buildAnalyticsReportBlocks(model){
 
   /* ---- notes: added under the last section, so they never sit alone on an empty page ---- */
   const notes = `<div style="${SANS}font-size:10.5px;line-height:1.6;color:${C.muted};margin-top:10px;">
-    Pending amounts cover the full pasted list (not only this year). Balances under AED 1 count as paid. “Collected” = paid ÷ invoiced for invoices issued in that month.</div>`;
+    Pending amounts cover the full pasted list (not only this year). Balances under AED 1 and minus balances count as 0. “Collected” = paid ÷ invoiced for invoices issued in that month.</div>`;
   blocks[blocks.length - 1] = blocks[blocks.length - 1].replace(/<\/div>\s*$/, notes + '</div>');
   return blocks;
 }
@@ -5223,6 +5187,75 @@ async function renderPdfPageToFile(page, filename, statusEl, opts){
     statusEl.textContent = `Failed: ${err.message || err}`;
     alert(`Something went wrong while generating the PDF:\n\n${err.message || err}\n\nPlease check your internet connection (this feature needs html2canvas and jsPDF from the internet) and try again.`);
   }
+}
+
+/* ══ PENDING BY MONTH — a separate PDF: who is still pending, month by month ══
+   Unpaid invoices grouped by the month they were issued (oldest month first).
+   Minus balances are not shown (they count as 0, the same as in the main report). */
+function buildPendingByMonthBlocks(model){
+  const R = RPT, blocks = [];
+  const byMonth = {};
+  model.records.filter(r => r.pendingAmount > 0).forEach(r => {
+    const m = byMonth[r.monthKey] = byMonth[r.monthKey] || {};
+    const c = m[r.customerKey] = m[r.customerKey] || { name: r.customer, amt: 0, inv: [] };
+    c.amt += r.pendingAmount; c.inv.push(r.invoice);
+  });
+  const months = Object.keys(byMonth).sort().map(mk => {
+    const list = Object.values(byMonth[mk]).map(c => ({ ...c, amt: Math.round(c.amt * 100) / 100 })).sort((a, b) => b.amt - a.amt);
+    return { mk, list, total: list.reduce((t, c) => t + c.amt, 0) };
+  });
+  const grand = months.reduce((t, x) => t + x.total, 0);
+  const custs = new Set(); months.forEach(x => x.list.forEach(c => custs.add(c.name)));
+  if(!months.length){
+    blocks.push(`<div class="pdf-block"><div style="${R.SANS}font-size:13px;color:${R.C.muted};">Nothing is pending — every invoice is paid.</div></div>`);
+    return blocks;
+  }
+  // summary: one line per month
+  let srows = '';
+  months.forEach((x, i) => {
+    srows += `<tr style="${i % 2 ? `background:${R.C.cream2};` : ''}"><td style="${R.TD}font-weight:600;">${escapeHTML(monthLabel(x.mk))}</td>
+      <td style="${R.TDR}">${x.list.length}</td><td style="${R.TDR}">${x.list.reduce((t, c) => t + c.inv.length, 0)}</td>
+      <td style="${R.TDR}font-weight:700;color:${R.C.red};">${R.fm(x.total)}</td></tr>`;
+  });
+  blocks.push(`<div class="pdf-block">${R.cards([
+      R.card(R.C.red, 'Total pending', 'AED ' + R.fm(grand), `${custs.size} customer${custs.size !== 1 ? 's' : ''}`),
+      R.card(R.C.gold, 'Months with pending', String(months.length), `${escapeHTML(monthLabel(months[0].mk))} to ${escapeHTML(monthLabel(months[months.length - 1].mk))}`),
+      R.card('#C27A12', 'Oldest month', escapeHTML(monthLabel(months[0].mk)), 'AED ' + R.fm(months[0].total) + ' still pending')])}
+    <div style="height:14px;"></div>${R.H2('Summary by month', 'Oldest month first.')}
+    ${R.table(`<thead><tr><th style="${R.TH}">Month</th><th style="${R.THR}">Customers</th><th style="${R.THR}">Invoices</th><th style="${R.THR}">Pending (AED)</th></tr></thead>`, srows,
+      `<tfoot><tr><td style="${R.TF}">Total</td><td style="${R.TF}"></td><td style="${R.TF}"></td><td style="${R.TFR}color:${R.C.red};">${R.fm(grand)}</td></tr></tfoot>`)}</div>`);
+  // one table per month
+  months.forEach((x, mi) => {
+    const CH = 18;
+    for(let i = 0; i < x.list.length; i += CH){
+      const part = x.list.slice(i, i + CH), first = i === 0, last = i + CH >= x.list.length;
+      let rows = '';
+      part.forEach((c, j) => {
+        const refs = c.inv.slice(0, 4).map(escapeHTML).join(', ') + (c.inv.length > 4 ? ` +${c.inv.length - 4}` : '');
+        rows += `<tr style="${j % 2 ? `background:${R.C.cream2};` : ''}"><td style="${R.TD}width:28px;color:${R.C.muted};">${i + j + 1}</td>
+          <td style="${R.TD}font-weight:600;">${escapeHTML(formatCustomerNameForDisplay(c.name))}</td>
+          <td style="${R.TD}font-size:11px;color:${R.C.muted};">${refs}</td><td style="${R.TDR}font-weight:700;">${R.fm(c.amt)}</td></tr>`;
+      });
+      const bar = R.monthBar(escapeHTML(monthLabel(x.mk)) + (first ? '' : ' <span style="font-size:11px;color:#CBBFAE;">(continued)</span>'),
+        `AED ${R.fm(x.total)} · ${x.list.length} customer${x.list.length !== 1 ? 's' : ''}`);
+      const foot = last ? `<tfoot><tr><td style="${R.TF}" colspan="3">Total for ${escapeHTML(monthLabel(x.mk))}</td><td style="${R.TFR}color:${R.C.red};">${R.fm(x.total)}</td></tr></tfoot>` : '';
+      blocks.push(`<div class="pdf-block">${mi === 0 && first ? R.H2('Who is pending — month by month', 'Unpaid invoices grouped by the month they were issued.') : ''}${R.table(`<thead><tr><th style="${R.TH}">#</th><th style="${R.TH}">Customer</th><th style="${R.TH}">Invoices</th><th style="${R.THR}">Pending (AED)</th></tr></thead>`, rows, foot, bar)}</div>`);
+    }
+  });
+  return blocks;
+}
+async function downloadPendingByMonthPDF(){
+  if(!analyticsModel){
+    alert('Please paste the data and click "Generate Report" first.');
+    return;
+  }
+  const statusEl = document.getElementById('analyticsPdfStatus');
+  statusEl.textContent = 'Preparing PDF…';
+  const page = document.getElementById('analyticsPdfPage');
+  page.innerHTML = RPT.pdfHeader('Pending by Month', `Who is still pending, month by month · As of ${escapeHTML(formatDueDate(todayISO()))}`)
+    + buildPendingByMonthBlocks(analyticsModel).join('');
+  await renderPdfPageToFile(page, `Windmill_Pending_by_Month_${todayISO()}.pdf`, statusEl,
+    { footer: 'Windmill Café & Roastery · Pending by Month · ' + formatDateDMY(todayISO()) });
 }
 
 async function downloadAnalyticsPDF(){
