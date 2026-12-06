@@ -1073,6 +1073,9 @@ table.pd-totals tr + tr td{ border-top:1px solid var(--pd-rule); }
 .ps-sig .who{ margin-top:1.5mm; font-size:9px; font-weight:800; letter-spacing:.08em; text-transform:uppercase; } .ps-sig div.co{ font-size:9.5px; color:#5c534b; }
 .ps-bank{ margin-top:5mm; font-size:10.5px; color:#2b2420; line-height:1.55; } .ps-bank .hd{ text-transform:uppercase; font-size:8.5px; font-weight:800; letter-spacing:.09em; color:#a8742a; margin-bottom:1mm; } .ps-bank .pay-label{ display:inline-block; min-width:24mm; font-weight:700; }
 .ps-auto{ margin-top:8mm; font-size:8.8px; color:#7a7068; text-align:center; }
+
+/* Payments Report on screen: space between sections (the PDF adds its own) */
+#analyticsFullReport .pdf-block,#branchFullReport .pdf-block,#allBranchFullReport .pdf-block,#allBranchSellReport .pdf-block{margin-bottom:20px;}
 </style>
 </head>
 <body>
@@ -2209,7 +2212,7 @@ const QUOTES_KEY = 'windmillQuotations_v1';
 const ITEMS_KEY = 'windmillQuotationItems_v1';
 const COUNTER_KEY = 'windmillQuotationRefCounter_v1';
 const DEVICE_ONLY = { 'windmillUiNav_v1': 1 };
-const cloud = { on:false, connected:false, base:null, applying:false, pushed:{}, timers:{}, pending:{}, itemsMap:null, status:'off', msg:'' };
+const cloud = { on:false, connected:false, base:null, applying:false, pushed:{}, timers:{}, pending:{}, baseVal:{}, itemsMap:null, status:'off', msg:'' };
 
 function cloudConfig(){
   if(FIREBASE_CONFIG) return FIREBASE_CONFIG;
@@ -2242,12 +2245,72 @@ function cloudOnLocalWrite(k, v){
   clearTimeout(cloud.timers[k]);
   cloud.timers[k] = setTimeout(() => cloudPushKey(k), 300);
 }
+/* FIX (lost entries): a list used to be sent whole, so a device that was offline
+   (or saving at the same moment) replaced another device's new entries.
+   Now the change is merged with what is in the cloud, inside a transaction:
+   only what THIS device added / changed / removed is applied. */
 function cloudPushKey(k){
   if(!(k in cloud.pending)) return Promise.resolve();
   const v = cloud.pending[k]; delete cloud.pending[k];
+  const b = cloud.baseVal[k];        // the cloud copy this device last saw (undefined = not known)
+  let merged = v;
   cloud.pushed[k] = v;
-  syncBaseMark(k, v);
-  return cloud.base.child('store/' + k).set(v == null ? null : { v, at: firebase.database.ServerValue.TIMESTAMP }).catch(cloudError);
+  return cloud.base.child('store/' + k).transaction(cur => {
+    const sv = (cur && cur.v != null) ? cur.v : undefined;
+    merged = syncMergeThree(k, b, v, sv);
+    return merged == null ? null : { v: merged, at: Date.now() };
+  }).then(res => {
+    if(!res || !res.committed) return;
+    syncBaseMark(k, merged);
+    // another device's entries were kept → show them here too
+    if(merged != null && merged !== v && !(k in cloud.pending) && localStorage.getItem(k) === v){ lsQuiet(k, merged); cloudRefreshViews([k]); }
+  }).catch(cloudError);
+}
+function syncIsObj(x){ return !!x && typeof x === 'object' && !Array.isArray(x); }
+function syncSame(x, y){ return JSON.stringify(x) === JSON.stringify(y); }
+/* B = cloud copy this device started from, L = this device now, S = cloud now */
+function syncMergeVal(B, L, S, depth){
+  if(syncSame(L, B)) return S;
+  if(syncSame(S, B) || syncSame(L, S)) return L;
+  if(depth < 4 && Array.isArray(B) && Array.isArray(L) && Array.isArray(S)){
+    const bm = new Map(B.map(e => [syncIdOf(e), e])), lm = new Map(L.map(e => [syncIdOf(e), e]));
+    const out = [], seen = new Set();
+    S.forEach(e => {
+      const i = syncIdOf(e); if(seen.has(i)) return; seen.add(i);
+      if(bm.has(i) && !lm.has(i)) return;                                        // removed on this device
+      if(bm.has(i) && lm.has(i) && !syncSame(lm.get(i), bm.get(i))) out.push(lm.get(i));  // changed on this device
+      else out.push(e);
+    });
+    L.forEach(e => { const i = syncIdOf(e); if(!seen.has(i) && !bm.has(i)){ seen.add(i); out.push(e); } });  // added on this device
+    return out;
+  }
+  if(depth < 4 && syncIsObj(B) && syncIsObj(L) && syncIsObj(S)){
+    const out = Object.assign({}, S);
+    new Set(Object.keys(B).concat(Object.keys(L))).forEach(x => {
+      const inB = x in B, inL = x in L;
+      if(inB && !inL){ if(x in out && syncSame(out[x], B[x])) delete out[x]; return; }   // removed here (unless changed elsewhere)
+      if(inB && syncSame(L[x], B[x])) return;                                              // not changed here
+      out[x] = (inB && (x in out)) ? syncMergeVal(B[x], L[x], out[x], depth + 1) : L[x];
+    });
+    return out;
+  }
+  return L;
+}
+function syncMergeThree(k, b, l, s){
+  if(l == null) return null;
+  if(s === undefined || s === l) return l;
+  if(b === undefined) return syncMergeAny(k, l, s);   // starting point not known: keep entries from both
+  if(s === b) return l;                               // nobody else changed it
+  if(l === b) return s;
+  if(SYNC_SINGLE[k]) return l;
+  if(k === 'windmillAddressBook_v1'){
+    const B = String(b).split('\n'), L = String(l).split('\n');
+    const out = String(s).split('\n').filter(x => !(B.includes(x) && !L.includes(x)));
+    L.forEach(x => { if(x.trim() && !B.includes(x) && !out.includes(x)) out.push(x); });
+    return out.join('\n');
+  }
+  let B, L, S; try{ B = JSON.parse(b); L = JSON.parse(l); S = JSON.parse(s); } catch(e){ return l; }
+  return JSON.stringify(syncMergeVal(B, L, S, 0));
 }
 function cloudFlushNow(){
   if(!cloud.on) return Promise.resolve();
@@ -2317,7 +2380,7 @@ const FIRST_MERGE = {
    the cloud. If the local copy has changed since then, local and cloud are
    MERGED (nothing is dropped) and the result is uploaded. */
 const SYNC_SINGLE = { windmillPaymentsSnapshot_v1:1, windmillPettyCashSummary_v1:1, windmillOverdueThresholdDays_v1:1, windmillLostCustomerExcludeLastMonth_v1:1 };
-function syncBaseMark(k, v){ try{ _lsSet.call(localStorage, 'wmdev_bh_' + k, v == null ? '' : sha256(String(v))); } catch(e){} }
+function syncBaseMark(k, v){ if(typeof cloud !== 'undefined') cloud.baseVal[k] = (v == null ? undefined : String(v)); try{ _lsSet.call(localStorage, 'wmdev_bh_' + k, v == null ? '' : sha256(String(v))); } catch(e){} }
 function syncLocalChanged(k, lv){ let bh = null; try{ bh = localStorage.getItem('wmdev_bh_' + k); } catch(e){} return !(bh && bh === sha256(String(lv))); }
 function syncIdOf(e){ if(e && typeof e === 'object') return String(e.id || e.ref || e.day || e.key || e.date || e.name || JSON.stringify(e)); return String(e); }
 function syncMergeAny(k, lv, cv){
@@ -2366,7 +2429,7 @@ async function cloudJoin(){
       lsQuiet(k, m); syncBaseMark(k, m);
     }
   }
-  Object.keys(up).forEach(k => { cloud.pushed[k] = up[k]; cloud.base.child('store/' + k).set({ v: up[k], at: firebase.database.ServerValue.TIMESTAMP }).catch(cloudError); });
+  Object.keys(up).forEach(k => { cloud.pushed[k] = up[k]; syncBaseMark(k, up[k]); cloud.base.child('store/' + k).set({ v: up[k], at: firebase.database.ServerValue.TIMESTAMP }).catch(cloudError); });
   syncKeepAside(preCloud);
 
   // items: add this computer's items that the cloud doesn't have (cloud prices win for the same name)
@@ -3241,6 +3304,17 @@ function dmyToISO(dmy){
   if(dt.getUTCFullYear() !== +y || dt.getUTCMonth() !== +mo - 1 || dt.getUTCDate() !== +d) return null;
   return `${y}-${mo.padStart(2,'0')}-${d.padStart(2,'0')}`;
 }
+/* FIX: credit amounts written in brackets "(500.00)" or with a minus at the end
+   "500.00-" (as accounting exports do) were skipped; now they are read as -500 */
+function parseMoney(v){
+  let t = String(v == null ? '' : v).trim().replace(/,/g, '').replace(/^AED\s*/i, '').replace(/\s*AED$/i, '');
+  let neg = false;
+  const br = t.match(/^\((.*)\)$/); if(br){ neg = true; t = br[1].trim(); }
+  if(/^[\d.]+-$/.test(t)){ neg = true; t = t.slice(0, -1); }
+  const n = parseFloat(t);
+  if(isNaN(n)) return NaN;
+  return neg ? -Math.abs(n) : n;
+}
 function isZeroMoney(n){ return Math.round((Number(n) || 0) * 100) === 0; }
 
 function isRowEmpty(tr){
@@ -3262,8 +3336,7 @@ function parsePastedData(){
     if(tokens.length < 2){ skipped.push(line); return; }
 
     const iso = dmyToISO(tokens[0]);
-    const amountRaw = tokens[tokens.length - 1].replace(/,/g, '');
-    const amount = parseFloat(amountRaw);
+    const amount = parseMoney(tokens[tokens.length - 1]);
 
     if(!iso || isNaN(amount)){ skipped.push(line); return; }
 
@@ -3540,7 +3613,7 @@ function groupBulkData(){
     // not the 4th "Amount" column.
     const amountRaw = tokens[tokens.length - 1];
     const iso = dmyToISO(dateRaw);
-    const amount = parseFloat(String(amountRaw).replace(/,/g, ''));
+    const amount = parseMoney(amountRaw);
     const customer = (customerRaw || '').trim();
 
     if(!iso || isNaN(amount) || !customer){ skipped.push(line); return; }
@@ -4072,7 +4145,7 @@ function parseAnalyticsData(){
     const invoiceRaw = tokens[1];
     const lastRaw = tokens[tokens.length - 1];
     const secondLastRaw = tokens[tokens.length - 2];
-    const lastAsNumber = parseFloat(String(lastRaw).replace(/,/g, ''));
+    const lastAsNumber = parseMoney(lastRaw);
     const secondLastLooksLikeDate = /^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}$/.test(secondLastRaw);
 
     let amountRaw, customerRaw, statusRaw = null, balanceDue = null, dueDateISO = null;
@@ -4091,9 +4164,12 @@ function parseAnalyticsData(){
     }
 
     const iso = dmyToISO(dateRaw);
-    const amount = parseFloat(String(amountRaw).replace(/,/g, ''));
+    const amount = parseMoney(amountRaw);
+    // FIX: a credit (minus balance, e.g. a credit note) is kept as a minus amount so it
+    // reduces the customer's pending total; dust under AED 1 counts as 0 everywhere
+    const balClean = balanceDue === null ? null : (Math.abs(balanceDue) < BALANCE_DUE_EPSILON ? 0 : balanceDue);
     const status = balanceDue !== null
-      ? (balanceDue >= BALANCE_DUE_EPSILON ? 'Pending' : 'Paid')
+      ? (balClean > 0 ? 'Pending' : 'Paid')
       : normalizeStatus(statusRaw);
 
     if(!iso || isNaN(amount) || !customerRaw || !status){ skipped.push(line); return; }
@@ -4103,9 +4179,9 @@ function parseAnalyticsData(){
     // partial payments correctly). For the legacy Amount/Status format there's
     // no separate balance figure, so Pending = full amount, Paid = nothing owed.
     const pendingAmount = balanceDue !== null
-      ? Math.max(balanceDue, 0)
+      ? balClean
       : (status === 'Pending' ? amount : 0);
-    const paidAmount = Math.max(amount - pendingAmount, 0);
+    const paidAmount = Math.max(amount - Math.max(pendingAmount, 0), 0);
 
     records.push({
       date: iso,
@@ -4155,9 +4231,9 @@ function buildAnalyticsModel(records){
 
   // Lost customers: no order placed in the last 3 months (as of the latest month in the data)
   const lostCustomers = [];
+  const monthNo = mk => { const [y, m] = String(mk).split('-').map(Number); return y * 12 + (m - 1); };   // FIX: calendar months
   Object.entries(customers).forEach(([key, c]) => {
-    const lastIdx = allMonths.indexOf(c.lastMonth);
-    if(latestIdx - lastIdx >= 3){
+    if(latestIdx >= 0 && monthNo(allMonths[latestIdx]) - monthNo(c.lastMonth) >= 3){
       const lastMonthRecords = c.records.filter(r => r.monthKey === c.lastMonth);
       const lastMonthRevenue = lastMonthRecords.reduce((s, r) => s + r.amount, 0);
       lostCustomers.push({ key, displayName: c.displayName, lastMonth: c.lastMonth, lastMonthRevenue });
@@ -4199,8 +4275,9 @@ function buildAnalyticsModel(records){
 
   // Pending balance grouped by customer (across the entire pasted dataset, not just the current year)
   const pendingByCustomer = Object.entries(customers).map(([key, c]) => {
-    const pendingRows = c.records.filter(r => r.status === 'Pending');
-    const pendingTotal = pendingRows.reduce((s, r) => s + r.pendingAmount, 0);
+    const pendingRows = c.records.filter(r => r.status === 'Pending' && r.pendingAmount > 0);
+    const credits = c.records.filter(r => r.pendingAmount < 0).reduce((s, r) => s + r.pendingAmount, 0);   // credit notes
+    const pendingTotal = Math.round((pendingRows.reduce((s, r) => s + r.pendingAmount, 0) + credits) * 100) / 100;
     return { key, displayName: c.displayName, pendingTotal, invoiceCount: pendingRows.length };
   }).filter(c => c.pendingTotal > 0)
     .sort((a, b) => b.pendingTotal - a.pendingTotal);
@@ -4519,13 +4596,16 @@ function computeOverdueCustomers(model, thresholdDays, excludeDismissed){
       r.status === 'Pending' && r.pendingAmount > 0 && daysOverdue(r.dueDate || r.date) >= thresholdDays
     );
     if(!overdueInvoices.length) return;
-    const totalOverdue = overdueInvoices.reduce((s, r) => s + r.pendingAmount, 0);
+    // credit notes of this customer are taken off (first from the overdue amount)
+    const credits = c.records.filter(r => r.pendingAmount < 0).reduce((s, r) => s + r.pendingAmount, 0);
+    const totalOverdue = Math.round((overdueInvoices.reduce((s, r) => s + r.pendingAmount, 0) + credits) * 100) / 100;
+    if(totalOverdue <= 0) return;                     // fully covered by credit notes
     if(excludeDismissed && isOverdueDismissed(dismissed, key, totalOverdue)) return;
     const maxDays = Math.max(...overdueInvoices.map(r => daysOverdue(r.dueDate || r.date)));
     // Total pending balance across ALL of this customer's invoices as of today
     // (not just the ones older than the threshold) — gives full context.
     const allPendingInvoices = c.records.filter(r => r.status === 'Pending' && r.pendingAmount > 0);
-    const totalPendingToday = allPendingInvoices.reduce((s, r) => s + r.pendingAmount, 0);
+    const totalPendingToday = Math.max(0, Math.round((allPendingInvoices.reduce((s, r) => s + r.pendingAmount, 0) + credits) * 100) / 100);
     rows.push({ key, displayName: c.displayName, invoices: overdueInvoices, totalOverdue, maxDays, totalPendingToday });
   });
   rows.sort((a, b) => b.maxDays - a.maxDays);
@@ -4858,178 +4938,159 @@ function buildHorizontalBarChartHTML(rows){
 }
 
 function buildAnalyticsReportBlocks(model){
+  /* ══ Payments Report — new layout (screen + PDF use the same blocks) ══ */
   const blocks = [];
-  const H3 = `font-family:'Fraunces',serif;font-size:16px;color:var(--coffee-deep);margin:0 0 10px;`;
-  const P = `font-size:12.5px;line-height:1.6;margin:0 0 8px;`;
-  const LI = `font-size:12.5px;line-height:1.7;margin:0 0 4px;padding-left:4px;`;
-  const INDENT = `margin:0 0 14px 18px;`;
+  const C = { ink:'#17130F', ink2:'#4E4439', muted:'#8A7E6E', gold:'#A8782E', gold2:'#C9A063', cream:'#F7F2EA', cream2:'#FBF7F0', line:'#E6DCCB', red:'#B23A2A', green:'#2E7D4F', esp:'#1d1814' };
+  const SANS = `font-family:'Inter',Arial,Helvetica,sans-serif;`;
+  const SERIF = `font-family:'Fraunces',Georgia,serif;`;
+  const fm = n => formatAmount(Math.round((Number(n) || 0) * 100) / 100);
+  const nm = s => escapeHTML(formatCustomerNameForDisplay(s));
+  const H2 = (title, sub) => `<div style="${SANS}margin:4px 0 12px;"><div style="${SERIF}font-size:19px;font-weight:600;color:${C.ink};">${title}</div>${sub ? `<div style="font-size:11.5px;color:${C.muted};margin-top:3px;line-height:1.5;">${sub}</div>` : ''}</div>`;
+  const TH = `${SANS}text-align:left;font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:${C.muted};padding:9px 10px;background:${C.cream};border-bottom:1px solid ${C.line};`;
+  const THR = `${TH}text-align:right;`;
+  const TD = `${SANS}padding:9px 10px;font-size:12px;color:${C.ink};border-bottom:1px solid ${C.line};vertical-align:middle;`;
+  const TDR = `${TD}text-align:right;white-space:nowrap;`;
+  const TF = `${SANS}padding:10px;font-size:12px;font-weight:700;color:${C.ink};background:${C.cream};border-top:2px solid ${C.ink};`;
+  const TFR = `${TF}text-align:right;white-space:nowrap;`;
+  const table = (head, body, foot) => `<div style="border:1px solid ${C.line};border-radius:12px;overflow:hidden;background:#fff;"><table style="width:100%;border-collapse:collapse;">${head}<tbody>${body}</tbody>${foot || ''}</table></div>`;
+  const money = (n, strong) => n < 0
+    ? `<span style="color:${C.green};${strong ? 'font-weight:700;' : ''}">${fm(n)}</span>`
+    : `<span style="${strong ? 'font-weight:700;' : ''}${n > 0 ? '' : `color:${C.muted};`}">${n ? fm(n) : '—'}</span>`;
 
-  // --- Monthly Summary: table layout matching the reference report ---
-  const MTH = `text-align:left;font-size:11px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;color:var(--ink-soft);padding:8px;border-bottom:2px solid var(--rule);background:#F3ECE0;`;
-  const MTHR = `${MTH}text-align:right;`;
-  const MTD = `padding:8px;font-size:12.5px;border-bottom:1px solid var(--rule);vertical-align:middle;`;
-  const MTDR = `${MTD}text-align:right;`;
-
-  const latestMonth = model.monthly[model.monthly.length - 1];
-  const activeCustomersLatest = latestMonth ? latestMonth.activeCustomers : 0;
-  const newCustEffLatest = latestMonth ? latestMonth.newCustomerEffectiveness : 0;
-  const newCustEffLatestLabel = latestMonth ? monthLabel(latestMonth.monthKey) : '';
-
-  let stats = `<div style="display:flex;gap:12px;margin:0 0 16px;">
-    <div style="flex:1;background:#F3ECE0;border-radius:8px;padding:12px 16px;">
-      <div style="font-size:11px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:4px;">Active Customers (${escapeHTML(newCustEffLatestLabel)})</div>
-      <div style="font-family:'Fraunces',serif;font-size:22px;color:var(--coffee-deep);">${activeCustomersLatest}</div>
-    </div>
-    <div style="flex:1;background:#F3ECE0;border-radius:8px;padding:12px 16px;">
-      <div style="font-size:11px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:4px;">New Cust. Effectiveness (${escapeHTML(newCustEffLatestLabel)})</div>
-      <div style="font-family:'Fraunces',serif;font-size:22px;color:var(--coffee-deep);">${newCustEffLatest.toFixed(1)}%</div>
-    </div>
-  </div>`;
-  blocks.push(`<div class="pdf-block">${stats}</div>`);
-
-  let ms = `<h3 style="${H3}">Monthly Summary (Pending Payments Update Report)</h3>`;
-  ms += `<table style="width:100%;border-collapse:collapse;table-layout:fixed;">
-    <colgroup>
-      <col style="width:20%;">
-      <col style="width:20%;">
-      <col style="width:20%;">
-      <col style="width:20%;">
-      <col style="width:20%;">
-    </colgroup>
-    <thead><tr>
-      <th style="${MTH}">Month</th>
-      <th style="${MTHR}">Invoiced</th>
-      <th style="${MTHR}">Paid</th>
-      <th style="${MTHR}">Pending</th>
-      <th style="${MTHR}">Active Cust.</th>
-    </tr></thead>
-    <tbody>`;
-  model.monthly.forEach((m, idx) => {
-    ms += `<tr>
-      <td style="${MTD}">${escapeHTML(m.label)}</td>
-      <td style="${MTDR}">${formatAmount(m.totalInvoiced)}</td>
-      <td style="${MTDR}">${formatAmount(m.totalPaid)}</td>
-      <td style="${MTDR}${m.totalPending > 0 ? 'color:var(--danger);' : ''}">${formatAmount(m.totalPending)}</td>
-      <td style="${MTDR}">${m.activeCustomers}</td>
-    </tr>`;
+  /* ---- numbers used by several sections ---- */
+  const open = model.records.filter(r => r.pendingAmount);            // still owed (+) or credit (−)
+  const BUCKETS = [['nd', 'Not due'], ['b30', '1–30'], ['b60', '31–60'], ['b90', '61–90'], ['b91', '90+']];
+  const bucketOf = r => { const d = daysOverdue(r.dueDate || r.date); return d <= 0 ? 'nd' : d <= 30 ? 'b30' : d <= 60 ? 'b60' : d <= 90 ? 'b90' : 'b91'; };
+  const aging = {}, agingTot = { nd:0, b30:0, b60:0, b90:0, b91:0 };
+  open.forEach(r => {
+    const a = aging[r.customerKey] = aging[r.customerKey] || { nd:0, b30:0, b60:0, b90:0, b91:0 };
+    const b = bucketOf(r); a[b] += r.pendingAmount; agingTot[b] += r.pendingAmount;
   });
-  ms += `</tbody></table>`;
-  blocks.push(`<div class="pdf-block">${ms}</div>`);
+  const totalOut = model.totalPendingAllCustomers;
+  const overdue60 = Math.max(0, agingTot.b90 + agingTot.b91);
+  const yInv = model.monthly.reduce((s, m) => s + m.totalInvoiced, 0), yPaid = model.monthly.reduce((s, m) => s + m.totalPaid, 0);
+  const collRate = yInv > 0 ? yPaid / yInv * 100 : 0;
+  const latest = model.monthly[model.monthly.length - 1];
+  const invCount = model.pendingByCustomer.reduce((s, c) => s + c.invoiceCount, 0);
 
-  // --- Invoicing vs Active Customers Growth chart ---
+  /* ---- 1. key numbers ---- */
+  const card = (bar, label, value, sub) => `<div style="flex:1;min-width:0;background:#fff;border:1px solid ${C.line};border-top:3px solid ${bar};border-radius:12px;padding:12px 14px;">
+      <div style="${SANS}font-size:9.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:${C.muted};">${label}</div>
+      <div style="${SERIF}font-size:21px;font-weight:600;color:${C.ink};margin-top:5px;white-space:nowrap;">${value}</div>
+      <div style="${SANS}font-size:10.5px;color:${C.muted};margin-top:3px;line-height:1.4;">${sub}</div></div>`;
+  blocks.push(`<div class="pdf-block"><div style="display:flex;gap:10px;">
+    ${card(C.red, 'Total outstanding', 'AED ' + fm(totalOut), `${model.pendingByCustomer.length} customer${model.pendingByCustomer.length !== 1 ? 's' : ''} · ${invCount} invoice${invCount !== 1 ? 's' : ''}`)}
+    ${card('#C27A12', 'Overdue 60+ days', 'AED ' + fm(overdue60), totalOut > 0 ? `${(overdue60 / totalOut * 100).toFixed(0)}% of what is outstanding` : 'nothing outstanding')}
+    ${card(C.green, 'Collected this year', collRate.toFixed(1) + '%', `AED ${fm(yPaid)} of ${fm(yInv)}`)}
+    ${card(C.gold, 'Active customers', latest ? String(latest.activeCustomers) : '0', latest ? `${latest.newCustomers.length} new · ${escapeHTML(latest.label)}` : '—')}
+  </div></div>`);
+
+  /* ---- 2. monthly summary ---- */
+  const maxPend = Math.max(1, ...model.monthly.map(m => Math.max(0, m.totalPending)));
+  let mrows = '';
+  model.monthly.forEach((m, i) => {
+    const rate = m.totalInvoiced > 0 ? Math.min(100, Math.max(0, m.totalPaid / m.totalInvoiced * 100)) : 0;
+    const bg = i % 2 ? `background:${C.cream2};` : '';
+    mrows += `<tr style="${bg}"><td style="${TD}font-weight:600;">${escapeHTML(m.label)}</td>
+      <td style="${TDR}">${fm(m.totalInvoiced)}</td><td style="${TDR}">${fm(m.totalPaid)}</td>
+      <td style="${TDR}"><div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;"><span style="display:inline-block;height:6px;border-radius:3px;background:${C.red};opacity:.75;width:${Math.round(Math.max(0, m.totalPending) / maxPend * 60)}px;"></span><span style="${m.totalPending > 0 ? `color:${C.red};font-weight:600;` : ''}">${fm(m.totalPending)}</span></div></td>
+      <td style="${TDR}"><div style="display:flex;align-items:center;justify-content:flex-end;gap:7px;"><span style="display:inline-block;width:46px;height:6px;border-radius:3px;background:${C.line};overflow:hidden;"><span style="display:block;height:6px;width:${rate.toFixed(0)}%;background:${C.green};"></span></span>${rate.toFixed(0)}%</div></td>
+      <td style="${TDR}">${m.activeCustomers}</td></tr>`;
+  });
+  const mTot = model.monthly.reduce((a, m) => ({ i: a.i + m.totalInvoiced, p: a.p + m.totalPaid, d: a.d + m.totalPending }), { i:0, p:0, d:0 });
+  blocks.push(`<div class="pdf-block">${H2('Monthly summary', 'Invoiced, collected and still pending for every month of the year.')}
+    ${table(`<thead><tr><th style="${TH}">Month</th><th style="${THR}">Invoiced</th><th style="${THR}">Paid</th><th style="${THR}">Pending</th><th style="${THR}">Collected</th><th style="${THR}">Active</th></tr></thead>`, mrows,
+      `<tfoot><tr><td style="${TF}">Total</td><td style="${TFR}">${fm(mTot.i)}</td><td style="${TFR}">${fm(mTot.p)}</td><td style="${TFR}color:${C.red};">${fm(mTot.d)}</td><td style="${TFR}">${collRate.toFixed(0)}%</td><td style="${TF}"></td></tr></tfoot>`)}</div>`);
+
+  /* ---- 3. growth chart (unchanged chart, new frame) ---- */
   const growthSVG = buildGrowthChartSVG(model);
   if(growthSVG){
-    blocks.push(`<div class="pdf-block">
-      <h3 style="${H3}">Invoicing vs Active Customers Growth</h3>
-      <p style="${P}color:var(--ink-soft);">Invoiced amount (AED) and Active Customers are on very different scales, so both are indexed to ${escapeHTML(monthLabel(model.monthly[0].monthKey))} = 100 to make the growth trends directly comparable.</p>
-      ${growthSVG}
-    </div>`);
+    blocks.push(`<div class="pdf-block">${H2('Invoicing vs active customers', `Both lines start at 100 in ${escapeHTML(monthLabel(model.monthly[0].monthKey))}, so the two growth trends can be compared.`)}
+      <div style="border:1px solid ${C.line};border-radius:12px;padding:10px 12px;background:#fff;">${growthSVG}</div></div>`);
   }
 
-  // --- Payment Pending by Customer: table layout matching the reference report ---
-  // Split into chunks (each its own pdf-block with a repeated header) so the PDF
-  // exporter never has to slice a single tall table image across pages — that
-  // slicing was causing duplicate rows to appear at page breaks.
-  const ppHeading = `<h3 style="${H3}">Payment Pending by Customer</h3>`;
-  if(model.pendingByCustomer.length){
-    const CHUNK_SIZE = 18;
-    const rows = model.pendingByCustomer;
-    for(let i = 0; i < rows.length; i += CHUNK_SIZE){
-      const chunk = rows.slice(i, i + CHUNK_SIZE);
-      const isFirstChunk = i === 0;
-      const isLastChunk = (i + CHUNK_SIZE) >= rows.length;
-      let pp = `<table style="width:100%;border-collapse:collapse;">
-        <thead><tr>
-          <th style="${MTH}">Customer</th>
-          <th style="${MTHR}">Pending Invoices</th>
-          <th style="${MTHR}">Pending Amount</th>
-        </tr></thead>
-        <tbody>`;
-      chunk.forEach(c => {
-        pp += `<tr>
-          <td style="${MTD}">${escapeHTML(formatCustomerNameForDisplay(c.displayName))}</td>
-          <td style="${MTDR}">${c.invoiceCount}</td>
-          <td style="${MTDR}color:var(--danger);">${formatAmount(c.pendingTotal)}</td>
-        </tr>`;
+  /* ---- 4. NEW: who is pending, month by month ---- */
+  const byMonth = {};
+  open.forEach(r => {
+    const m = byMonth[r.monthKey] = byMonth[r.monthKey] || {};
+    const c = m[r.customerKey] = m[r.customerKey] || { name: r.customer, amt: 0, inv: [] };
+    c.amt += r.pendingAmount; c.inv.push(r.invoice);
+  });
+  const monthKeys = Object.keys(byMonth).sort();
+  const monthIntro = H2('Who is pending — month by month', 'Unpaid invoices grouped by the month they were issued, oldest month first. Credit notes are shown in green.');
+  const shown = monthKeys.map(mk => {
+    const list = Object.values(byMonth[mk]).map(c => ({ ...c, amt: Math.round(c.amt * 100) / 100 })).filter(c => c.amt !== 0).sort((a, b) => b.amt - a.amt);
+    return { mk, list, total: list.reduce((s, c) => s + c.amt, 0) };
+  }).filter(x => x.list.length);
+  if(!shown.length){
+    blocks.push(`<div class="pdf-block">${monthIntro}<div style="${SANS}font-size:12.5px;color:${C.muted};">Nothing is pending — every invoice is paid. 🎉</div></div>`);
+  }
+  shown.forEach((x, mi) => {
+    const CH = 15;
+    for(let i = 0; i < x.list.length; i += CH){
+      const part = x.list.slice(i, i + CH), first = i === 0, last = i + CH >= x.list.length;
+      const bar = `<div style="display:flex;justify-content:space-between;align-items:baseline;background:${C.esp};color:#F6EEDD;border-radius:10px 10px 0 0;padding:10px 14px;">
+        <span style="${SERIF}font-size:15px;font-weight:600;">${escapeHTML(monthLabel(x.mk))}${first ? '' : ' <span style="font-size:11px;color:#CBBFAE;">(continued)</span>'}</span>
+        <span style="${SANS}font-size:11.5px;color:${C.gold2};font-weight:700;">AED ${fm(x.total)} · ${x.list.length} customer${x.list.length !== 1 ? 's' : ''}</span></div>`;
+      let rows = '';
+      part.forEach((c, j) => {
+        const refs = c.inv.slice(0, 4).map(escapeHTML).join(', ') + (c.inv.length > 4 ? ` +${c.inv.length - 4}` : '');
+        rows += `<tr style="${j % 2 ? `background:${C.cream2};` : ''}"><td style="${TD}width:28px;color:${C.muted};">${i + j + 1}</td>
+          <td style="${TD}font-weight:600;">${nm(c.name)}${c.amt < 0 ? ` <span style="font-size:10px;color:${C.green};font-weight:700;">CREDIT</span>` : ''}</td>
+          <td style="${TD}font-size:11px;color:${C.muted};">${refs}</td><td style="${TDR}">${money(c.amt, true)}</td></tr>`;
       });
-      pp += `</tbody>`;
-      if(isLastChunk){
-        pp += `<tfoot><tr>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;border-top:2px solid var(--rule);">Total Outstanding</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${model.pendingByCustomer.reduce((s,c)=>s+c.invoiceCount,0)}</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);color:var(--danger);">${formatAmount(model.totalPendingAllCustomers)}</td>
-        </tr></tfoot>`;
-      }
-      pp += `</table>`;
-      // The heading is glued into the FIRST chunk's block (not a separate block) so
-      // the exporter can never place the title alone at the bottom of a page with
-      // the table pushed to the next page, leaving a blank gap underneath it.
-      blocks.push(`<div class="pdf-block">${isFirstChunk ? ppHeading : ''}${pp}</div>`);
+      const foot = last ? `<tfoot><tr><td style="${TF}" colspan="3">Total for ${escapeHTML(monthLabel(x.mk))}</td><td style="${TFR}color:${C.red};">${fm(x.total)}</td></tr></tfoot>` : '';
+      blocks.push(`<div class="pdf-block">${mi === 0 && first ? monthIntro : ''}<div style="border:1px solid ${C.line};border-radius:10px;overflow:hidden;background:#fff;">${bar}<table style="width:100%;border-collapse:collapse;">
+        <thead><tr><th style="${TH}">#</th><th style="${TH}">Customer</th><th style="${TH}">Invoices</th><th style="${THR}">Pending (AED)</th></tr></thead><tbody>${rows}</tbody>${foot}</table></div></div>`);
+    }
+  });
+
+  /* ---- 5. pending by customer, with aging ---- */
+  const agingIntro = H2('Payment pending by customer — aging', 'How old each customer’s unpaid balance is. Days are counted from the due date (or the invoice date when there is none). Credit notes are taken off.');
+  if(model.pendingByCustomer.length){
+    const pos = BUCKETS.map(([k]) => Math.max(0, agingTot[k])), posSum = pos.reduce((a, b) => a + b, 0) || 1;
+    const BC = ['#9BB89F', '#E3C27A', '#E0A15A', '#D9774A', C.red];
+    const stack = `<div style="margin:0 0 12px;"><div style="display:flex;height:12px;border-radius:6px;overflow:hidden;background:${C.line};">${pos.map((v, i) => v > 0 ? `<span style="width:${(v / posSum * 100).toFixed(2)}%;background:${BC[i]};"></span>` : '').join('')}</div>
+      <div style="${SANS}display:flex;gap:14px;flex-wrap:wrap;margin-top:7px;font-size:10.5px;color:${C.ink2};">${BUCKETS.map(([k, l], i) => `<span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${BC[i]};margin-right:5px;vertical-align:-1px;"></span>${l}${k === 'nd' ? '' : ' days'}: <b>${fm(agingTot[k])}</b></span>`).join('')}</div></div>`;
+    const head = `<thead><tr><th style="${TH}">Customer</th><th style="${THR}">Inv.</th>${BUCKETS.map(([, l]) => `<th style="${THR}">${l}</th>`).join('')}<th style="${THR}">Total</th></tr></thead>`;
+    const rowsAll = model.pendingByCustomer, CH = 18;
+    for(let i = 0; i < rowsAll.length; i += CH){
+      const part = rowsAll.slice(i, i + CH), last = i + CH >= rowsAll.length;
+      let rows = '';
+      part.forEach((c, j) => {
+        const a = aging[c.key] || {};
+        rows += `<tr style="${j % 2 ? `background:${C.cream2};` : ''}"><td style="${TD}font-weight:600;">${nm(c.displayName)}</td><td style="${TDR}">${c.invoiceCount}</td>
+          ${BUCKETS.map(([k]) => `<td style="${TDR}${k === 'b91' && a[k] > 0 ? `color:${C.red};font-weight:600;` : ''}">${money(Math.round((a[k] || 0) * 100) / 100)}</td>`).join('')}
+          <td style="${TDR}color:${C.red};font-weight:700;">${fm(c.pendingTotal)}</td></tr>`;
+      });
+      const foot = last ? `<tfoot><tr><td style="${TF}">Total outstanding</td><td style="${TFR}">${invCount}</td>${BUCKETS.map(([k]) => `<td style="${TFR}">${fm(agingTot[k])}</td>`).join('')}<td style="${TFR}color:${C.red};">${fm(totalOut)}</td></tr></tfoot>` : '';
+      blocks.push(`<div class="pdf-block">${i === 0 ? agingIntro + stack : ''}${table(head, rows, foot)}</div>`);
     }
   } else {
-    blocks.push(`<div class="pdf-block">${ppHeading}<p style="${P}color:var(--ink-soft);">No pending balances — everyone is fully paid up.</p></div>`);
+    blocks.push(`<div class="pdf-block">${agingIntro}<div style="${SANS}font-size:12.5px;color:${C.muted};">No pending balances — everyone is fully paid up.</div></div>`);
   }
 
-  // --- Notes ---
-  blocks.push(`<div class="pdf-block"><p style="font-size:11px;line-height:1.6;color:var(--ink-soft);margin:10px 0 0;">
-    Notes: "Payment Pending by Customer" totals pending balances across the full pasted dataset (not limited to the current year), shown as "Total Outstanding" at the bottom of the table.
-  </p></div>`);
-
-  // --- Overdue Follow-up (200+ days, threshold configurable): still-pending
-  // balances older than the threshold, one row per customer (flat table,
-  // styled distinctly with extra padding/zebra rows for a clean, management-
-  // ready look), with the Owner/Manager Number + Note typed in on screen
-  // carried into the PDF. Uses its own O-prefixed style consts so the other
-  // report tables above (which share MTH/MTD) are not affected. ---
+  /* ---- 6. overdue follow-up (threshold set on screen) ---- */
   const overdueThresholdDays = loadOverdueThreshold();
   const overdueRows = computeOverdueCustomers(model, overdueThresholdDays);
   if(overdueRows.length){
     const overdueContacts = loadOverdueContacts();
-    const overdueGrandTotal = overdueRows.reduce((s, r) => s + r.totalOverdue, 0);
-    const OMTH = `text-align:left;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#6b5d4d;padding:12px 14px;border-bottom:2px solid #d8cdb8;background:#F3ECE0;`;
-    const OMTHR = `${OMTH}text-align:right;`;
-    const OMTD = `padding:12px 14px;font-size:13px;line-height:1.5;border-bottom:1px solid var(--rule);vertical-align:middle;`;
-    const OMTDR = `${OMTD}text-align:right;`;
-    let ov = `<h3 style="${H3}">⚠ Overdue ${overdueThresholdDays}+ Days — Action Needed</h3>`;
-    ov += `<div style="border:1px solid #d8cdb8;border-radius:10px;overflow:hidden;">
-    <table style="width:100%;border-collapse:collapse;">
-      <thead><tr>
-        <th style="${OMTH}">Customer</th>
-        <th style="${OMTHR}">Days Overdue</th>
-        <th style="${OMTHR}">Overdue Balance</th>
-        <th style="${OMTHR}">Total Pending (Today)</th>
-        <th style="${OMTH}">Owner / Manager Number</th>
-        <th style="${OMTH}">Note</th>
-      </tr></thead>
-      <tbody>`;
+    let rows = '';
     overdueRows.forEach((r, i) => {
       const c = overdueContacts[r.key] || { mobile: '', note: '' };
-      const rowBg = i % 2 === 1 ? 'background:#FBF8F2;' : '';
-      ov += `<tr style="${rowBg}">
-        <td style="${OMTD}">${escapeHTML(formatCustomerNameForDisplay(r.displayName))}</td>
-        <td style="${OMTDR}">${r.maxDays}</td>
-        <td style="${OMTDR}color:var(--danger);font-weight:600;">${formatAmount(r.totalOverdue)}</td>
-        <td style="${OMTDR}font-weight:600;">${formatAmount(r.totalPendingToday)}</td>
-        <td style="${OMTD}">${escapeHTML(c.mobile || '')}</td>
-        <td style="${OMTD}">${escapeHTML(c.note || '')}</td>
-      </tr>`;
+      rows += `<tr style="${i % 2 ? `background:${C.cream2};` : ''}"><td style="${TD}font-weight:600;">${nm(r.displayName)}</td><td style="${TDR}">${r.maxDays}</td>
+        <td style="${TDR}color:${C.red};font-weight:600;">${fm(r.totalOverdue)}</td><td style="${TDR}font-weight:600;">${fm(r.totalPendingToday)}</td>
+        <td style="${TD}">${escapeHTML(c.mobile || '')}</td><td style="${TD}font-size:11px;">${escapeHTML(c.note || '')}</td></tr>`;
     });
-    ov += `</tbody><tfoot><tr style="background:#EDE3D3;">
-      <td style="padding:13px 14px;font-size:13px;font-weight:700;border-top:2px solid #d8cdb8;">Total (${overdueThresholdDays}+ days)</td>
-      <td style="border-top:2px solid #d8cdb8;"></td>
-      <td style="padding:13px 14px;font-size:13px;font-weight:700;text-align:right;border-top:2px solid #d8cdb8;color:var(--danger);">${formatAmount(overdueGrandTotal)}</td>
-      <td style="padding:13px 14px;font-size:13px;font-weight:700;text-align:right;border-top:2px solid #d8cdb8;">${formatAmount(overdueRows.reduce((s,r)=>s+r.totalPendingToday,0))}</td>
-      <td style="border-top:2px solid #d8cdb8;" colspan="2"></td>
-    </tr></tfoot></table>
-    </div>`;
-    blocks.push(`<div class="pdf-block">${ov}</div>`);
+    blocks.push(`<div class="pdf-block">${H2(`⚠ Overdue ${overdueThresholdDays}+ days — action needed`, 'Owner / manager numbers and notes are the ones typed in on screen.')}
+      ${table(`<thead><tr><th style="${TH}">Customer</th><th style="${THR}">Days</th><th style="${THR}">Overdue</th><th style="${THR}">Pending today</th><th style="${TH}">Owner / manager</th><th style="${TH}">Note</th></tr></thead>`, rows,
+        `<tfoot><tr><td style="${TF}">Total (${overdueThresholdDays}+ days)</td><td style="${TF}"></td><td style="${TFR}color:${C.red};">${fm(overdueRows.reduce((s, r) => s + r.totalOverdue, 0))}</td><td style="${TFR}">${fm(overdueRows.reduce((s, r) => s + r.totalPendingToday, 0))}</td><td style="${TF}" colspan="2"></td></tr></tfoot>`)}</div>`);
   }
 
-  // NOTE: Lost Customers used to be appended here, but it is now its own
-  // separate report (see buildLostCustomerReportBlocks + downloadLostCustomersPDF)
-  // so the Pending Payments report and the Lost Customer report never get
-  // mixed into a single PDF.
-
+  /* ---- notes: added under the last section, so they never sit alone on an empty page ---- */
+  const notes = `<div style="${SANS}font-size:10.5px;line-height:1.6;color:${C.muted};margin-top:10px;">
+    Pending amounts cover the full pasted list (not only this year). Balances under AED 1 count as paid. “Collected” = paid ÷ invoiced for invoices issued in that month.</div>`;
+  blocks[blocks.length - 1] = blocks[blocks.length - 1].replace(/<\/div>\s*$/, notes + '</div>');
   return blocks;
 }
 
@@ -5070,7 +5131,7 @@ function renderAnalyticsFullReport(model){
 // them into an A4 PDF, splitting across pages as needed. Reused by the
 // Customer Analytics report, the per-branch Full Analysis report, and the
 // All-Branch Sell Report so the page-break logic only lives in one place.
-async function renderPdfPageToFile(page, filename, statusEl){
+async function renderPdfPageToFile(page, filename, statusEl, opts){
   try{
     await sleep(150); // let the layout settle before screenshotting
 
@@ -5133,6 +5194,19 @@ async function renderPdfPageToFile(page, filename, statusEl){
       pageStarted = false;
     }
 
+    // page footer: report name + "Page x of y" (only for reports that ask for it)
+    if(opts && opts.footer){
+      const total = pdf.getNumberOfPages();
+      for(let i = 1; i <= total; i++){
+        pdf.setPage(i);
+        pdf.setDrawColor(230, 220, 203); pdf.setLineWidth(0.3);
+        pdf.line(marginMM, pageHeightMM - 11, pageWidthMM - marginMM, pageHeightMM - 11);
+        pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8); pdf.setTextColor(138, 126, 110);
+        pdf.text(opts.footer, marginMM, pageHeightMM - 7);
+        pdf.text(`Page ${i} of ${total}`, pageWidthMM - marginMM, pageHeightMM - 7, { align: 'right' });
+      }
+    }
+
     const blob = pdf.output('blob');
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -5167,12 +5241,18 @@ async function downloadAnalyticsPDF(){
 
   const headerHTML = `
     <div class="pdf-block" id="pdfReportHeader">
-      <div style="font-family:'Fraunces',serif;font-size:20px;font-weight:700;color:var(--coffee-deep);margin-bottom:4px;">Windmill Café &amp; Roastery LLC SPC</div>
-      <div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#000;margin-bottom:4px;">Customer Analytics Report — Pending Payments Update Report (${rangeText})</div>
+      <div style="background:#1d1814;border-radius:14px;padding:20px 24px;display:flex;justify-content:space-between;align-items:center;gap:16px;">
+        <div style="font-family:'Inter',Arial,sans-serif;">
+          <div style="font-size:10px;letter-spacing:.26em;text-transform:uppercase;color:#C9A063;font-weight:700;">Windmill Café &amp; Roastery LLC SPC</div>
+          <div style="font-family:'Fraunces',Georgia,serif;font-size:27px;font-weight:600;color:#F6EEDD;margin-top:6px;">Pending Payments Report</div>
+          <div style="font-size:11.5px;color:#CBBFAE;margin-top:5px;">${escapeHTML(rangeText)}${rangeText ? ' · ' : ''}As of ${escapeHTML(formatDueDate(todayISO()))}</div>
+        </div>
+        <div style="width:70px;height:70px;border-radius:50%;background:#F6EEDD;display:flex;align-items:center;justify-content:center;flex:none;"><img src="${CA_LOGO_DATA_URI}" alt="" style="width:52px;height:52px;object-fit:contain;"></div>
+      </div>
     </div>`;
 
   page.innerHTML = headerHTML + buildAnalyticsReportBlocks(analyticsModel).join('');
-  await renderPdfPageToFile(page, `Windmill_Analytics_Report_${todayISO()}.pdf`, statusEl);
+  await renderPdfPageToFile(page, `Windmill_Pending_Payments_Report_${todayISO()}.pdf`, statusEl, { footer: 'Windmill Café & Roastery · Pending Payments Report · ' + formatDateDMY(todayISO()) });
 }
 
 // Standalone "Lost Customer Report" PDF — separate button, separate file,
@@ -5358,128 +5438,191 @@ function buildBranchSalesModel(records){
   };
 }
 
-function branchStatCard(label, value){
-  return `<div style="flex:1;min-width:150px;background:#F3ECE0;border-radius:8px;padding:12px 16px;">
-    <div style="font-size:11px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:4px;">${escapeHTML(label)}</div>
-    <div style="font-family:'Fraunces',serif;font-size:20px;color:var(--coffee-deep);">${value}</div>
-  </div>`;
-}
-
-// Simple horizontal bar chart (Cash / Card / Beanz share of total sales) as inline SVG.
-function buildPaymentShareSVG(model){
-  if(!model.totalSales) return '';
-  const width = 640, barHeight = 26, gap = 14, leftLabelW = 60, rightValW = 150;
-  const chartW = width - leftLabelW - rightValW;
-  const items = [
-    { label: 'Cash', value: model.totalCash, pct: model.cashPct, color: '#B8863B' },
-    { label: 'Card', value: model.totalCard, pct: model.cardPct, color: '#3B2A20' },
-    { label: 'Beanz', value: model.totalBeanz, pct: model.beanzPct, color: '#A5473A' }
-  ];
-  const height = items.length * (barHeight + gap) + gap;
-
-  let bars = '';
-  items.forEach((it, idx) => {
-    const y = gap + idx * (barHeight + gap);
-    const w = Math.max(2, (it.pct / 100) * chartW);
-    bars += `
-      <text x="0" y="${y + barHeight * 0.65}" font-family="Inter,sans-serif" font-size="12" fill="#6B5D4F">${it.label}</text>
-      <rect x="${leftLabelW}" y="${y}" width="${chartW}" height="${barHeight}" rx="4" fill="#EDE6DA"/>
-      <rect x="${leftLabelW}" y="${y}" width="${w}" height="${barHeight}" rx="4" fill="${it.color}"/>
-      <text x="${leftLabelW + chartW + 10}" y="${y + barHeight * 0.65}" font-family="Inter,sans-serif" font-size="12" fill="#2A211B">${formatAmount(it.value)} (${it.pct.toFixed(1)}%)</text>`;
-  });
-
-  return `<svg viewBox="0 0 ${width} ${height}" width="100%" style="max-width:640px;display:block;">${bars}</svg>`;
-}
-
-// --- Full Detail Analysis Report (single selected branch) ---
-function buildBranchFullReportBlocks(branchName, model){
-  const H3 = `font-family:'Fraunces',serif;font-size:16px;color:var(--coffee-deep);margin:0 0 10px;`;
-  const P = `font-size:12.5px;line-height:1.6;margin:0 0 8px;`;
-  const MTH = `text-align:left;font-size:11px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;color:var(--ink-soft);padding:8px;border-bottom:2px solid var(--rule);background:#F3ECE0;`;
-  const MTHR = `${MTH}text-align:right;`;
-  const MTD = `padding:8px;font-size:12.5px;border-bottom:1px solid var(--rule);vertical-align:middle;`;
-  const MTDR = `${MTD}text-align:right;`;
-
-  const blocks = [];
-  const rangeText = model.dateRange ? `${formatDateDMY(model.dateRange.from)} to ${formatDateDMY(model.dateRange.to)}` : 'No data yet';
-
-  // Each branch's section always starts on a fresh page (data-page-break),
-  // but the name/period heading stays in the SAME block as the stats cards
-  // that follow it, so the new page fills up naturally instead of leaving
-  // the heading stranded alone on an almost-empty page.
-  const stats = `<div style="display:flex;gap:10px;flex-wrap:wrap;margin:0 0 16px;">
-    ${branchStatCard('Total Sales', formatAmount(model.totalSales))}
-    ${branchStatCard('Cash', `${formatAmount(model.totalCash)} (${model.cashPct.toFixed(1)}%)`)}
-    ${branchStatCard('Card', `${formatAmount(model.totalCard)} (${model.cardPct.toFixed(1)}%)`)}
-    ${branchStatCard('Beanz', `${formatAmount(model.totalBeanz)} (${model.beanzPct.toFixed(1)}%)`)}
-  </div>`;
-  blocks.push(`<div class="pdf-block" data-page-break="true">
-    <h3 style="${H3}">${escapeHTML(branchName)} — Full Detail Analysis Report</h3>
-    <p style="${P}color:var(--ink-soft);">Period: ${escapeHTML(rangeText)} · ${model.records.length} day(s) of data</p>
-    ${stats}
-  </div>`);
-
-  if(model.monthly.length){
-    let ms = `<h3 style="${H3}">Monthly Summary</h3>`;
-    ms += `<table style="width:100%;border-collapse:collapse;table-layout:fixed;">
-      <colgroup><col style="width:24%;"><col style="width:19%;"><col style="width:19%;"><col style="width:19%;"><col style="width:19%;"></colgroup>
-      <thead><tr><th style="${MTH}">Month</th><th style="${MTHR}">Cash</th><th style="${MTHR}">Card</th><th style="${MTHR}">Beanz</th><th style="${MTHR}">Total</th></tr></thead>
-      <tbody>`;
-    model.monthly.forEach(m => {
-      ms += `<tr>
-        <td style="${MTD}">${escapeHTML(m.label)}</td>
-        <td style="${MTDR}">${formatAmount(m.cash)}</td>
-        <td style="${MTDR}">${formatAmount(m.card)}</td>
-        <td style="${MTDR}">${formatAmount(m.beanz)}</td>
-        <td style="${MTDR}">${formatAmount(m.total)}</td>
-      </tr>`;
+/* ══════════════════════════════════════════════════════════════════
+   BRANCH SALES REPORTS — new layout (same look as the Payments Report)
+   One shared kit: PDF header, section band, cards, tables, charts.
+══════════════════════════════════════════════════════════════════ */
+const RPT = (() => {
+  const C = { ink:'#17130F', ink2:'#4E4439', muted:'#8A7E6E', gold:'#A8782E', gold2:'#C9A063', cream:'#F7F2EA', cream2:'#FBF7F0', line:'#E6DCCB', red:'#B23A2A', green:'#2E7D4F', esp:'#1d1814' };
+  const PAY = { cash:'#C9A063', card:'#3B2A20', beanz:'#A5473A' };
+  const BRC = ['#C9A063', '#3B2A20', '#A5473A', '#6B8E7A', '#7A6CA8', '#B8863B'];
+  const SANS = `font-family:'Inter',Arial,Helvetica,sans-serif;`;
+  const SERIF = `font-family:'Fraunces',Georgia,serif;`;
+  const fm = n => formatAmount(Math.round((Number(n) || 0) * 100) / 100);
+  const short = n => { n = Number(n) || 0; return n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : n.toFixed(0); };
+  const H2 = (title, sub) => `<div style="${SANS}margin:4px 0 12px;"><div style="${SERIF}font-size:19px;font-weight:600;color:${C.ink};">${title}</div>${sub ? `<div style="font-size:11.5px;color:${C.muted};margin-top:3px;line-height:1.5;">${sub}</div>` : ''}</div>`;
+  const TH = `${SANS}text-align:left;font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:${C.muted};padding:9px 10px;background:${C.cream};border-bottom:1px solid ${C.line};`;
+  const THR = `${TH}text-align:right;`;
+  const TD = `${SANS}padding:8px 10px;font-size:12px;color:${C.ink};border-bottom:1px solid ${C.line};vertical-align:middle;`;
+  const TDR = `${TD}text-align:right;white-space:nowrap;`;
+  const TF = `${SANS}padding:10px;font-size:12px;font-weight:700;color:${C.ink};background:${C.cream};border-top:2px solid ${C.ink};`;
+  const TFR = `${TF}text-align:right;white-space:nowrap;`;
+  const table = (head, body, foot, topBar) => `<div style="border:1px solid ${C.line};border-radius:12px;overflow:hidden;background:#fff;">${topBar || ''}<table style="width:100%;border-collapse:collapse;">${head}<tbody>${body}</tbody>${foot || ''}</table></div>`;
+  const card = (bar, label, value, sub) => `<div style="flex:1;min-width:0;background:#fff;border:1px solid ${C.line};border-top:3px solid ${bar};border-radius:12px;padding:12px 14px;">
+      <div style="${SANS}font-size:9.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:${C.muted};">${label}</div>
+      <div style="${SERIF}font-size:18px;font-weight:600;color:${C.ink};margin-top:5px;white-space:nowrap;">${value}</div>
+      <div style="${SANS}font-size:10.5px;color:${C.muted};margin-top:3px;line-height:1.4;">${sub}</div></div>`;
+  const cards = list => `<div style="display:flex;gap:10px;">${list.join('')}</div>`;
+  const pdfHeader = (title, sub) => `<div class="pdf-block"><div style="background:${C.esp};border-radius:14px;padding:20px 24px;display:flex;justify-content:space-between;align-items:center;gap:16px;">
+      <div style="${SANS}"><div style="font-size:10px;letter-spacing:.26em;text-transform:uppercase;color:${C.gold2};font-weight:700;">Windmill Café &amp; Roastery LLC SPC</div>
+      <div style="${SERIF}font-size:27px;font-weight:600;color:#F6EEDD;margin-top:6px;">${title}</div>
+      <div style="font-size:11.5px;color:#CBBFAE;margin-top:5px;">${sub}</div></div>
+      <div style="width:70px;height:70px;border-radius:50%;background:#F6EEDD;display:flex;align-items:center;justify-content:center;flex:none;"><img src="${CA_LOGO_DATA_URI}" alt="" style="width:52px;height:52px;object-fit:contain;"></div></div></div>`;
+  const band = (title, right, sub) => `<div style="display:flex;justify-content:space-between;align-items:center;background:${C.esp};color:#F6EEDD;border-radius:12px;padding:14px 18px;margin:0 0 12px;">
+      <div><div style="${SERIF}font-size:21px;font-weight:600;">${title}</div>${sub ? `<div style="${SANS}font-size:11px;color:#CBBFAE;margin-top:3px;">${sub}</div>` : ''}</div>
+      <div style="${SANS}font-size:12px;color:${C.gold2};font-weight:700;text-align:right;">${right || ''}</div></div>`;
+  const monthBar = (title, right) => `<div style="display:flex;justify-content:space-between;align-items:baseline;background:${C.esp};color:#F6EEDD;padding:10px 14px;">
+      <span style="${SERIF}font-size:15px;font-weight:600;">${title}</span><span style="${SANS}font-size:11.5px;color:${C.gold2};font-weight:700;">${right}</span></div>`;
+  // Cash / Card / Beanz (or any parts) as one stacked bar with a legend
+  const splitBar = parts => {
+    const tot = parts.reduce((s, p) => s + Math.max(0, p.value), 0) || 1;
+    return `<div style="background:#fff;border:1px solid ${C.line};border-radius:12px;padding:12px 14px;">
+      <div style="display:flex;height:14px;border-radius:7px;overflow:hidden;background:${C.line};">${parts.map(p => p.value > 0 ? `<span style="width:${(p.value / tot * 100).toFixed(2)}%;background:${p.color};"></span>` : '').join('')}</div>
+      <div style="${SANS}display:flex;gap:18px;flex-wrap:wrap;margin-top:9px;font-size:11px;color:${C.ink2};">${parts.map(p => `<span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${p.color};margin-right:6px;vertical-align:-1px;"></span>${escapeHTML(p.label)} <b>${(p.value / tot * 100).toFixed(1)}%</b> · AED ${fm(p.value)}</span>`).join('')}</div></div>`;
+  };
+  // stacked columns (one column per month), e.g. Cash/Card/Beanz or one part per branch
+  const columns = (labels, series, opts) => {
+    opts = opts || {};
+    if(!labels.length) return '';
+    const W = 680, H = opts.sub ? 250 : 230, L = 46, R = 10, T = 22, B = opts.sub ? 60 : 46, pw = W - L - R, ph = H - T - B;
+    const totals = labels.map((_, i) => series.reduce((s, x) => s + Math.max(0, x.values[i] || 0), 0));
+    const max = Math.max(1, ...totals) * 1.12;
+    const slot = pw / labels.length, bw = Math.min(46, slot * 0.6);
+    let g = '';
+    for(let k = 0; k <= 4; k++){ const v = max * k / 4, y = T + ph - (v / max) * ph;
+      g += `<line x1="${L}" y1="${y.toFixed(1)}" x2="${W - R}" y2="${y.toFixed(1)}" stroke="${C.line}" stroke-width="1"/><text x="${L - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-family="Inter,Arial" font-size="9.5" fill="${C.muted}">${short(v)}</text>`; }
+    labels.forEach((lb, i) => {
+      const x = L + slot * i + (slot - bw) / 2; let y = T + ph;
+      series.forEach(sr => { const v = Math.max(0, sr.values[i] || 0), h = v / max * ph; if(h > 0){ y -= h; g += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="${sr.color}"/>`; } });
+      const hi = opts.highlight === i;
+      if(hi) g += `<rect x="${(x - 4).toFixed(1)}" y="${T - 4}" width="${(bw + 8).toFixed(1)}" height="${(ph + 4).toFixed(1)}" rx="5" fill="none" stroke="${C.gold}" stroke-width="1.5" stroke-dasharray="3 3"/>`;
+      g += `<text x="${(x + bw / 2).toFixed(1)}" y="${(y - 6).toFixed(1)}" text-anchor="middle" font-family="Inter,Arial" font-size="10" font-weight="700" fill="${hi ? C.gold : C.ink}">${hi ? '★ ' : ''}${short(totals[i])}</text>`;
+      g += `<text x="${(x + bw / 2).toFixed(1)}" y="${T + ph + 16}" text-anchor="middle" font-family="Inter,Arial" font-size="10" ${hi ? `font-weight="800" fill="${C.gold}"` : `fill="${C.ink2}"`}>${escapeHTML(lb)}</text>`;
+      if(opts.sub && opts.sub[i]) g += `<text x="${(x + bw / 2).toFixed(1)}" y="${T + ph + 29}" text-anchor="middle" font-family="Inter,Arial" font-size="8.5" fill="${C.muted}">${escapeHTML(opts.sub[i])}</text>`;
     });
-    ms += `</tbody></table>`;
-    blocks.push(`<div class="pdf-block">${ms}</div>`);
-  }
+    const legend = series.length < 2 && !opts.legend ? '' : series.map((sr, i) => `<rect x="${L + i * 120}" y="${H - 14}" width="10" height="10" rx="2" fill="${sr.color}"/><text x="${L + i * 120 + 15}" y="${H - 5}" font-family="Inter,Arial" font-size="10.5" fill="${C.ink2}">${escapeHTML(sr.name)}</text>`).join('');
+    return `<div style="background:#fff;border:1px solid ${C.line};border-radius:12px;padding:10px 12px;"><svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block;">${g}${legend}</svg></div>`;
+  };
+  const shareBar = (pct, color) => `<div style="display:flex;align-items:center;justify-content:flex-end;gap:7px;"><span style="display:inline-block;width:34px;height:6px;border-radius:3px;background:${C.line};overflow:hidden;"><span style="display:block;height:6px;width:${Math.max(0, Math.min(100, pct)).toFixed(0)}%;background:${color};"></span></span>${pct.toFixed(1)}%</div>`;
+  return { C, PAY, BRC, SANS, SERIF, fm, short, H2, TH, THR, TD, TDR, TF, TFR, table, card, cards, pdfHeader, band, monthBar, splitBar, columns, shareBar };
+})();
+const shortMonth = mk => { const [y, m] = mk.split('-').map(Number); return MONTH_NAMES[m - 1].slice(0, 3) + ' ' + String(y).slice(2); };
+const midMonth = mk => { const [y, m] = mk.split('-').map(Number); return MONTH_NAMES[m - 1].slice(0, 3) + ' ' + y; };
+const weekday = iso => { try{ return new Date(iso + 'T00:00:00').toLocaleDateString('en-GB', { weekday: 'short' }); } catch(e){ return ''; } };
+/* average sales for each day of the week (Mon … Sun) */
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+function weekdayStats(records){
+  const s = WEEKDAYS.map(n => ({ n, cash: 0, card: 0, beanz: 0, total: 0, count: 0 }));
+  records.forEach(r => { const i = (new Date(r.date + 'T00:00:00').getDay() + 6) % 7, x = s[i]; x.cash += r.cash; x.card += r.card; x.beanz += r.beanz; x.total += r.total; x.count++; });
+  s.forEach(x => { const c = x.count || 1; x.aCash = x.cash / c; x.aCard = x.card / c; x.aBeanz = x.beanz / c; x.avg = x.count ? x.total / x.count : 0; });
+  return s;
+}
+function bestIndex(arr){ let b = -1; arr.forEach((v, i) => { if(v > 0 && (b < 0 || v > arr[b])) b = i; }); return b; }
+/* "Which day sells the most?" — weekday chart + top 5 days, for one branch */
+function branchWeekdayBlock(model){
+  const R = RPT;
+  if(model.records.length < 7) return '';
+  const w = weekdayStats(model.records), bi = bestIndex(w.map(x => x.avg)), low = w.filter(x => x.count).reduce((m, x) => (!m || x.avg < m.avg) ? x : m, null);
+  const chart = R.columns(WEEKDAYS, [
+    { name: 'Cash', color: R.PAY.cash, values: w.map(x => x.aCash) },
+    { name: 'Card', color: R.PAY.card, values: w.map(x => x.aCard) },
+    { name: 'Beanz', color: R.PAY.beanz, values: w.map(x => x.aBeanz) }], { highlight: bi, sub: w.map(x => x.count ? x.count + ' days' : '') });
+  const best = w[bi], diff = best && low && low.avg ? (best.avg - low.avg) / low.avg * 100 : 0;
+  const top = model.records.slice().sort((a, b) => b.total - a.total).slice(0, 5);
+  let rows = '';
+  top.forEach((r, i) => {
+    rows += `<tr style="${i === 0 ? 'background:#FBF0DE;' : (i % 2 ? `background:${R.C.cream2};` : '')}"><td style="${R.TD}width:30px;font-weight:800;color:${i === 0 ? R.C.gold : R.C.muted};">${i + 1}</td>
+      <td style="${R.TD}font-weight:600;">${escapeHTML(formatDateDMY(r.date))}</td><td style="${R.TD}">${weekday(r.date)}</td>
+      <td style="${R.TDR}">${R.fm(r.cash)}</td><td style="${R.TDR}">${R.fm(r.card)}</td><td style="${R.TDR}">${R.fm(r.beanz)}</td><td style="${R.TDR}font-weight:700;">${R.fm(r.total)}</td></tr>`;
+  });
+  const topTable = R.table(`<thead><tr><th style="${R.TH}">#</th><th style="${R.TH}">Date</th><th style="${R.TH}">Day</th><th style="${R.THR}">Cash</th><th style="${R.THR}">Card</th><th style="${R.THR}">Beanz</th><th style="${R.THR}">Total</th></tr></thead>`, rows);
+  const sub = best ? `Average sale on each day of the week. <b style="color:${R.C.gold};">${best.n}</b> sells the most (AED ${R.fm(best.avg)} a day${low && low !== best ? `, ${diff.toFixed(0)}% more than ${low.n}` : ''}).` : '';
+  return `<div class="pdf-block">${R.H2('Which day sells the most?', sub)}${chart}<div style="height:12px;"></div>
+    <div style="${R.SANS}font-size:12px;font-weight:700;color:${R.C.ink};margin:0 0 6px;">Top 5 best days</div>${topTable}</div>`;
+}
+function branchExtras(model){
+  const days = model.records.length;
+  const best = model.records.reduce((b, r) => (!b || r.total > b.total) ? r : b, null);
+  return { days, avg: days ? model.totalSales / days : 0, best };
+}
+function branchRangeText(model){ return model.dateRange ? `${formatDateDMY(model.dateRange.from)} to ${formatDateDMY(model.dateRange.to)}` : 'No data yet'; }
+function paySplitParts(cash, card, beanz){ return [{ label: 'Cash', value: cash, color: RPT.PAY.cash }, { label: 'Card', value: card, color: RPT.PAY.card }, { label: 'Beanz', value: beanz, color: RPT.PAY.beanz }]; }
 
-  const shareSVG = buildPaymentShareSVG(model);
-  if(shareSVG){
-    blocks.push(`<div class="pdf-block"><h3 style="${H3}">Payment Method Share</h3>${shareSVG}</div>`);
-  }
-
-  const dailyHeading = `<h3 style="${H3}">Daily Sales</h3>`;
-  if(model.records.length){
-    const CHUNK_SIZE = 24;
-    for(let i = 0; i < model.records.length; i += CHUNK_SIZE){
-      const chunk = model.records.slice(i, i + CHUNK_SIZE);
-      const isFirst = i === 0;
-      const isLast = (i + CHUNK_SIZE) >= model.records.length;
-
-      let dt = `<table style="width:100%;border-collapse:collapse;">
-        <thead><tr><th style="${MTH}">Date</th><th style="${MTHR}">Cash</th><th style="${MTHR}">Card</th><th style="${MTHR}">Beanz</th><th style="${MTHR}">Total</th></tr></thead>
-        <tbody>`;
-      chunk.forEach(r => {
-        dt += `<tr>
-          <td style="${MTD}">${escapeHTML(formatDateDMY(r.date))}</td>
-          <td style="${MTDR}">${formatAmount(r.cash)}</td>
-          <td style="${MTDR}">${formatAmount(r.card)}</td>
-          <td style="${MTDR}">${formatAmount(r.beanz)}</td>
-          <td style="${MTDR}">${formatAmount(r.total)}</td>
-        </tr>`;
+/* daily sales, one table per month (dark month bar on top), best day marked */
+function branchDailyBlocks(model, opts){
+  opts = opts || {};
+  const R = RPT, blocks = [];
+  // compact rows so a whole month (up to 31 days) fits on one A4 page
+  const TD = R.TD.replace('padding:8px 10px;font-size:12px;', 'padding:4px 10px;font-size:11.5px;'), TDR = TD + 'text-align:right;white-space:nowrap;';
+  const byM = {}; model.records.forEach(r => { (byM[r.monthKey] = byM[r.monthKey] || []).push(r); });
+  const keys = Object.keys(byM).sort();
+  keys.forEach((mk, mi) => {
+    const rows = byM[mk], tot = rows.reduce((a, r) => ({ cash: a.cash + r.cash, card: a.card + r.card, beanz: a.beanz + r.beanz, total: a.total + r.total }), { cash:0, card:0, beanz:0, total:0 });
+    const best = rows.reduce((b, r) => (!b || r.total > b.total) ? r : b, null);
+    const CH = 31;   // a whole month fits on one A4 page
+    for(let i = 0; i < rows.length; i += CH){
+      const part = rows.slice(i, i + CH), first = i === 0, last = i + CH >= rows.length;
+      let body = '';
+      part.forEach((r, j) => {
+        const isBest = best && r.date === best.date;
+        body += `<tr style="${isBest ? `background:#FBF0DE;` : (j % 2 ? `background:${R.C.cream2};` : '')}"><td style="${TD}font-weight:600;">${escapeHTML(formatDateDMY(r.date))} <span style="color:${R.C.muted};font-weight:400;font-size:11px;">${weekday(r.date)}</span>${isBest ? ` <span style="font-size:9.5px;font-weight:800;color:${R.C.gold};letter-spacing:.05em;">BEST</span>` : ''}</td>
+          <td style="${TDR}">${R.fm(r.cash)}</td><td style="${TDR}">${R.fm(r.card)}</td><td style="${TDR}">${R.fm(r.beanz)}</td><td style="${TDR}font-weight:700;">${R.fm(r.total)}</td></tr>`;
       });
-      dt += `</tbody>`;
-      if(isLast){
-        dt += `<tfoot><tr>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;border-top:2px solid var(--rule);">Total</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(model.totalCash)}</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(model.totalCard)}</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(model.totalBeanz)}</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(model.totalSales)}</td>
-        </tr></tfoot>`;
-      }
-      dt += `</table>`;
-      blocks.push(`<div class="pdf-block">${isFirst ? dailyHeading : ''}${dt}</div>`);
+      const foot = last ? `<tfoot><tr><td style="${R.TF}">Total · ${rows.length} day${rows.length !== 1 ? 's' : ''}</td><td style="${R.TFR}">${R.fm(tot.cash)}</td><td style="${R.TFR}">${R.fm(tot.card)}</td><td style="${R.TFR}">${R.fm(tot.beanz)}</td><td style="${R.TFR}">${R.fm(tot.total)}</td></tr></tfoot>` : '';
+      const head = `<thead><tr><th style="${R.TH}">Date</th><th style="${R.THR}">Cash</th><th style="${R.THR}">Card</th><th style="${R.THR}">Beanz</th><th style="${R.THR}">Total</th></tr></thead>`;
+      const bar = R.monthBar(escapeHTML(monthLabel(mk)) + (first ? '' : ' <span style="font-size:11px;color:#CBBFAE;">(continued)</span>'), `AED ${R.fm(tot.total)} · avg ${R.fm(tot.total / rows.length)} / day`);
+      const top = mi === 0 && first ? (opts.prefix != null ? opts.prefix : R.H2('Daily sales', 'Every day, grouped by month. The best day of each month is marked.')) : '';
+      blocks.push(`<div class="pdf-block"${mi === 0 && first && opts.pageBreak ? ' data-page-break="true"' : ''}>${top}${R.table(head, body, foot, bar)}</div>`);
     }
-  } else {
-    blocks.push(`<div class="pdf-block">${dailyHeading}<p style="${P}color:var(--ink-soft);">No data saved for this branch yet — paste rows above and click "Save All Branches" first.</p></div>`);
-  }
+  });
+  return blocks;
+}
 
+/* --- Full Detail Analysis Report (one branch) --- */
+function buildBranchFullReportBlocks(branchName, model, opts){
+  opts = opts || {};
+  const R = RPT, blocks = [], x = branchExtras(model);
+  const pb = opts.pageBreak === false ? '' : ' data-page-break="true"';
+  if(!model.records.length){
+    blocks.push(`<div class="pdf-block"${pb}>${R.band(escapeHTML(branchName), '', 'No data yet')}<div style="${R.SANS}font-size:12.5px;color:${R.C.muted};">No data saved for this branch yet — paste rows above and click "Save All Branches" first.</div></div>`);
+    return blocks;
+  }
+  // band + key numbers + payment split stay together at the top of the branch's page
+  blocks.push(`<div class="pdf-block"${pb}>
+    ${R.band(escapeHTML(branchName), `AED ${R.fm(model.totalSales)}`, `${escapeHTML(branchRangeText(model))} · ${x.days} day${x.days !== 1 ? 's' : ''} of data`)}
+    ${R.cards([
+      R.card(R.C.gold, 'Total sales', 'AED ' + R.fm(model.totalSales), `${x.days} day${x.days !== 1 ? 's' : ''} of data`),
+      R.card(R.C.green, 'Average per day', 'AED ' + R.fm(x.avg), 'total ÷ days'),
+      R.card('#C27A12', 'Best day', x.best ? 'AED ' + R.fm(x.best.total) : '—', x.best ? `${escapeHTML(formatDateDMY(x.best.date))} · ${weekday(x.best.date)}` : ''),
+      R.card(R.C.esp, 'Card share', model.cardPct.toFixed(1) + '%', `cash ${model.cashPct.toFixed(1)}% · beanz ${model.beanzPct.toFixed(1)}%`)
+    ])}
+    <div style="height:12px;"></div>${R.splitBar(paySplitParts(model.totalCash, model.totalCard, model.totalBeanz))}
+  </div>`);
+  // monthly summary, compared by average per day (fair even when a month is not finished)
+  if(model.monthly.length){
+    let body = '';
+    model.monthly.forEach((m, i) => {
+      const avg = m.days ? m.total / m.days : 0, prev = model.monthly[i - 1], pAvg = prev && prev.days ? prev.total / prev.days : 0;
+      const ch = prev && pAvg ? (avg - pAvg) / pAvg * 100 : null;
+      const chHtml = ch === null ? `<span style="color:${R.C.muted};">—</span>` : `<span style="color:${ch >= 0 ? R.C.green : R.C.red};font-weight:700;">${ch >= 0 ? '▲' : '▼'} ${Math.abs(ch).toFixed(1)}%</span>`;
+      body += `<tr style="${i % 2 ? `background:${R.C.cream2};` : ''}"><td style="${R.TD}font-weight:600;white-space:nowrap;">${escapeHTML(midMonth(m.monthKey))}</td><td style="${R.TDR}">${m.days}</td>
+        <td style="${R.TDR}">${R.fm(m.cash)}</td><td style="${R.TDR}">${R.fm(m.card)}</td><td style="${R.TDR}">${R.fm(m.beanz)}</td>
+        <td style="${R.TDR}font-weight:700;">${R.fm(m.total)}</td><td style="${R.TDR}">${R.fm(avg)}</td><td style="${R.TDR}">${chHtml}</td></tr>`;
+    });
+    const head = `<thead><tr><th style="${R.TH}">Month</th><th style="${R.THR}">Days</th><th style="${R.THR}">Cash</th><th style="${R.THR}">Card</th><th style="${R.THR}">Beanz</th><th style="${R.THR}">Total</th><th style="${R.THR}">Avg / day</th><th style="${R.THR}">vs last month</th></tr></thead>`;
+    const foot = `<tfoot><tr><td style="${R.TF}">Total</td><td style="${R.TFR}">${x.days}</td><td style="${R.TFR}">${R.fm(model.totalCash)}</td><td style="${R.TFR}">${R.fm(model.totalCard)}</td><td style="${R.TFR}">${R.fm(model.totalBeanz)}</td><td style="${R.TFR}">${R.fm(model.totalSales)}</td><td style="${R.TFR}">${R.fm(x.avg)}</td><td style="${R.TF}"></td></tr></tfoot>`;
+    blocks.push(`<div class="pdf-block">${R.H2('Monthly summary', '“vs last month” compares the average per day, so a month that is not finished yet is still fair.')}${R.table(head, body, foot)}</div>`);
+    if(model.monthly.length >= 2){
+      const lb = model.monthly.map(m => shortMonth(m.monthKey));
+      blocks.push(`<div class="pdf-block">${R.H2('Sales by month', 'Each column is one month, split into Cash, Card and Beanz.')}${R.columns(lb, [
+        { name: 'Cash', color: R.PAY.cash, values: model.monthly.map(m => m.cash) },
+        { name: 'Card', color: R.PAY.card, values: model.monthly.map(m => m.card) },
+        { name: 'Beanz', color: R.PAY.beanz, values: model.monthly.map(m => m.beanz) }])}</div>`);
+    }
+  }
+  const wk = branchWeekdayBlock(model);
+  if(wk) blocks.push(wk);
+  blocks.push(...branchDailyBlocks(model));
   return blocks;
 }
 
@@ -5505,7 +5648,7 @@ function generateBranchFullReport(){
   currentBranchFullReportName = branch;
 
   hideOtherBranchReportSections('branchFullReportResults');
-  document.getElementById('branchFullReport').innerHTML = buildBranchFullReportBlocks(branch, model).join('');
+  document.getElementById('branchFullReport').innerHTML = buildBranchFullReportBlocks(branch, model, { pageBreak: false }).join('');
   document.getElementById('branchFullReportResults').style.display = '';
   document.getElementById('branchFullReportResults').scrollIntoView({ behavior: 'smooth' });
 }
@@ -5515,161 +5658,77 @@ async function downloadBranchFullReportPDF(){
     alert('Please click "Generate Full Analysis Report" first.');
     return;
   }
-
   const statusEl = document.getElementById('branchFullReportPdfStatus');
   statusEl.textContent = 'Preparing PDF…';
-
   const page = document.getElementById('analyticsPdfPage');
-  const headerHTML = `<div class="pdf-block" id="pdfBranchReportHeader">
-    <div style="font-family:'Fraunces',serif;font-size:20px;font-weight:700;color:var(--coffee-deep);margin-bottom:4px;">Windmill Café &amp; Roastery LLC SPC</div>
-    <div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#000;margin-bottom:4px;">${escapeHTML(currentBranchFullReportName)} — Full Detail Analysis Report</div>
-  </div>`;
-
-  page.innerHTML = headerHTML + buildBranchFullReportBlocks(currentBranchFullReportName, currentBranchFullReportModel).join('');
-  await renderPdfPageToFile(page, `Windmill_${currentBranchFullReportName.replace(/\s+/g, '_')}_Analysis_${todayISO()}.pdf`, statusEl);
+  const m = currentBranchFullReportModel;
+  page.innerHTML = RPT.pdfHeader(escapeHTML(currentBranchFullReportName) + ' — Sales Analysis', `${escapeHTML(branchRangeText(m))} · Made on ${escapeHTML(formatDueDate(todayISO()))}`)
+    + buildBranchFullReportBlocks(currentBranchFullReportName, m, { pageBreak: false }).join('');
+  await renderPdfPageToFile(page, `Windmill_${currentBranchFullReportName.replace(/\s+/g, '_')}_Analysis_${todayISO()}.pdf`, statusEl,
+    { footer: `Windmill Café & Roastery · ${currentBranchFullReportName} — Sales Analysis · ${formatDateDMY(todayISO())}` });
 }
 
-// --- Full Detail Analysis Report: all 4 branches, one after another ---
-// Horizontal bar chart comparing Total Sales across all 4 branches — used as
-// the single combined "final" chart at the top of the all-branch reports.
-function buildBranchComparisonSVG(branchModels){
-  const items = branchModels.filter(b => b.model.totalSales > 0);
-  if(!items.length) return '';
-
-  const grandTotal = items.reduce((sum, b) => sum + b.model.totalSales, 0);
-  const width = 640, barHeight = 30, gap = 16, leftLabelW = 110, rightValW = 160;
-  const chartW = width - leftLabelW - rightValW;
-  const maxVal = Math.max(...items.map(b => b.model.totalSales));
-  const colors = ['#B8863B', '#3B2A20', '#A5473A', '#6B8E7A'];
-  const height = items.length * (barHeight + gap) + gap;
-
-  let bars = '';
-  items.forEach((it, idx) => {
-    const y = gap + idx * (barHeight + gap);
-    const w = Math.max(2, (it.model.totalSales / maxVal) * chartW);
-    const pct = grandTotal ? (it.model.totalSales / grandTotal * 100) : 0;
-    bars += `
-      <text x="0" y="${y + barHeight * 0.62}" font-family="Inter,sans-serif" font-size="12" fill="#6B5D4F">${escapeHTML(it.branch.replace(' Branch', ''))}</text>
-      <rect x="${leftLabelW}" y="${y}" width="${chartW}" height="${barHeight}" rx="4" fill="#EDE6DA"/>
-      <rect x="${leftLabelW}" y="${y}" width="${w}" height="${barHeight}" rx="4" fill="${colors[idx % colors.length]}"/>
-      <text x="${leftLabelW + chartW + 10}" y="${y + barHeight * 0.62}" font-family="Inter,sans-serif" font-size="12" fill="#2A211B">${formatAmount(it.model.totalSales)} (${pct.toFixed(1)}%)</text>`;
+/* --- cover pages for the all-branch reports --- */
+function allBranchModels(){ const store = loadBranchSalesStore(); return BRANCH_NAMES.map(branch => ({ branch, model: buildBranchSalesModel(store[branch] || []) })); }
+function allBranchCoverBlocks(bms, withChart){
+  const R = RPT, blocks = [];
+  const g = bms.reduce((a, b) => ({ cash: a.cash + b.model.totalCash, card: a.card + b.model.totalCard, beanz: a.beanz + b.model.totalBeanz, total: a.total + b.model.totalSales }), { cash:0, card:0, beanz:0, total:0 });
+  if(!g.total){ blocks.push(`<div class="pdf-block">${R.H2('All branches', '')}<div style="${R.SANS}font-size:12.5px;color:${R.C.muted};">No branch sales saved yet — paste rows above and click "Save All Branches" first.</div></div>`); return blocks; }
+  const withData = bms.filter(b => b.model.records.length);
+  const top = withData.slice().sort((a, b) => b.model.totalSales - a.model.totalSales)[0];
+  const avgAll = withData.reduce((s, b) => s + b.model.totalSales / b.model.records.length, 0);
+  const from = withData.map(b => b.model.dateRange.from).sort()[0], to = withData.map(b => b.model.dateRange.to).sort().slice(-1)[0];
+  blocks.push(`<div class="pdf-block">${R.cards([
+    R.card(R.C.gold, 'Total sales — all branches', 'AED ' + R.fm(g.total), `${withData.length} of ${bms.length} branches with data`),
+    R.card(R.C.green, 'Average per day', 'AED ' + R.fm(avgAll), 'all branches together'),
+    R.card('#C27A12', 'Top branch', top ? escapeHTML(top.branch.replace(' Branch', '')) : '—', top ? `${(top.model.totalSales / g.total * 100).toFixed(1)}% of all sales` : ''),
+    R.card(R.C.esp, 'Period', from ? escapeHTML(formatDateDMY(from)) : '—', to ? 'to ' + escapeHTML(formatDateDMY(to)) : '')
+  ])}<div style="height:12px;"></div>${R.splitBar(paySplitParts(g.cash, g.card, g.beanz))}</div>`);
+  // comparison table with share bars
+  let body = '';
+  bms.forEach((b, i) => {
+    const m = b.model, d = m.records.length, share = g.total ? m.totalSales / g.total * 100 : 0;
+    body += `<tr style="${i % 2 ? `background:${R.C.cream2};` : ''}"><td style="${R.TD}font-weight:600;white-space:nowrap;"><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${R.BRC[i % R.BRC.length]};margin-right:7px;"></span>${escapeHTML(b.branch.replace(' Branch', ''))}</td>
+      <td style="${R.TDR}">${R.fm(m.totalCash)}</td><td style="${R.TDR}">${R.fm(m.totalCard)}</td><td style="${R.TDR}">${R.fm(m.totalBeanz)}</td>
+      <td style="${R.TDR}font-weight:700;">${R.fm(m.totalSales)}</td><td style="${R.TDR}">${d ? R.fm(m.totalSales / d) : '—'}</td><td style="${R.TDR}">${R.shareBar(share, R.BRC[i % R.BRC.length])}</td></tr>`;
   });
-
-  return `<svg viewBox="0 0 ${width} ${height}" width="100%" style="max-width:640px;display:block;">${bars}</svg>`;
-}
-
-function buildBranchComparisonBlock(){
-  const H3 = `font-family:'Fraunces',serif;font-size:16px;color:var(--coffee-deep);margin:0 0 10px;`;
-  const store = loadBranchSalesStore();
-  const branchModels = BRANCH_NAMES.map(branch => ({ branch, model: buildBranchSalesModel(store[branch] || []) }));
-  const svg = buildBranchComparisonSVG(branchModels);
-  if(!svg) return '';
-  return `<div class="pdf-block"><h3 style="${H3}">Branch Comparison — Total Sales</h3>${svg}</div>`;
-}
-
-// Fills the rest of the cover page (after the Branch Comparison chart) with
-// two more useful, genuinely informative pieces: an aggregate Cash/Card/Beanz
-// split across all branches, and a one-glance summary table — instead of
-// leaving that space blank before the per-branch pages begin.
-function buildAllBranchSummaryBlock(){
-  const H3 = `font-family:'Fraunces',serif;font-size:16px;color:var(--coffee-deep);margin:0 0 10px;`;
-  const MTH = `text-align:left;font-size:11px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;color:var(--ink-soft);padding:8px;border-bottom:2px solid var(--rule);background:#F3ECE0;`;
-  const MTHR = `${MTH}text-align:right;`;
-  const MTD = `padding:8px;font-size:12.5px;border-bottom:1px solid var(--rule);vertical-align:middle;`;
-  const MTDR = `${MTD}text-align:right;`;
-
-  const store = loadBranchSalesStore();
-  const branchModels = BRANCH_NAMES.map(branch => ({ branch, model: buildBranchSalesModel(store[branch] || []) }));
-  const grandCash = branchModels.reduce((s, b) => s + b.model.totalCash, 0);
-  const grandCard = branchModels.reduce((s, b) => s + b.model.totalCard, 0);
-  const grandBeanz = branchModels.reduce((s, b) => s + b.model.totalBeanz, 0);
-  const grandTotal = grandCash + grandCard + grandBeanz;
-  if(!grandTotal) return '';
-
-  // Aggregate Cash / Card / Beanz split across ALL branches combined.
-  const items = [
-    { label: 'Cash', value: grandCash, color: '#B8863B' },
-    { label: 'Card', value: grandCard, color: '#3B2A20' },
-    { label: 'Beanz', value: grandBeanz, color: '#A5473A' }
-  ];
-  const width = 640, barHeight = 26, gap = 14, leftLabelW = 60, rightValW = 160;
-  const chartW = width - leftLabelW - rightValW;
-  const maxVal = Math.max(...items.map(it => it.value)) || 1;
-  const chartHeight = items.length * (barHeight + gap) + gap;
-  let bars = '';
-  items.forEach((it, idx) => {
-    const y = gap + idx * (barHeight + gap);
-    const w = Math.max(2, (it.value / maxVal) * chartW);
-    const pct = grandTotal ? (it.value / grandTotal * 100) : 0;
-    bars += `
-      <text x="0" y="${y + barHeight * 0.62}" font-family="Inter,sans-serif" font-size="12" fill="#6B5D4F">${it.label}</text>
-      <rect x="${leftLabelW}" y="${y}" width="${chartW}" height="${barHeight}" rx="4" fill="#EDE6DA"/>
-      <rect x="${leftLabelW}" y="${y}" width="${w}" height="${barHeight}" rx="4" fill="${it.color}"/>
-      <text x="${leftLabelW + chartW + 10}" y="${y + barHeight * 0.62}" font-family="Inter,sans-serif" font-size="12" fill="#2A211B">${formatAmount(it.value)} (${pct.toFixed(1)}%)</text>`;
-  });
-  const svg = `<svg viewBox="0 0 ${width} ${chartHeight}" width="100%" style="max-width:640px;display:block;">${bars}</svg>`;
-
-  // One-glance summary table: every branch's Cash/Card/Beanz/Total/Share, plus a Grand Total row.
-  let rows = '';
-  branchModels.forEach(({ branch, model }) => {
-    const share = grandTotal ? (model.totalSales / grandTotal * 100) : 0;
-    rows += `<tr>
-      <td style="${MTD}">${escapeHTML(branch)}</td>
-      <td style="${MTDR}">${formatAmount(model.totalCash)}</td>
-      <td style="${MTDR}">${formatAmount(model.totalCard)}</td>
-      <td style="${MTDR}">${formatAmount(model.totalBeanz)}</td>
-      <td style="${MTDR}">${formatAmount(model.totalSales)}</td>
-      <td style="${MTDR}">${share.toFixed(1)}%</td>
-    </tr>`;
-  });
-  const table = `<table style="width:100%;border-collapse:collapse;table-layout:fixed;">
-    <colgroup><col style="width:26%;"><col style="width:15%;"><col style="width:15%;"><col style="width:15%;"><col style="width:15%;"><col style="width:14%;"></colgroup>
-    <thead><tr><th style="${MTH}">Branch</th><th style="${MTHR}">Cash</th><th style="${MTHR}">Card</th><th style="${MTHR}">Beanz</th><th style="${MTHR}">Total</th><th style="${MTHR}">Share</th></tr></thead>
-    <tbody>${rows}</tbody>
-    <tfoot><tr>
-      <td style="padding:10px 8px;font-size:12.5px;font-weight:700;border-top:2px solid var(--rule);">Grand Total</td>
-      <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(grandCash)}</td>
-      <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(grandCard)}</td>
-      <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(grandBeanz)}</td>
-      <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(grandTotal)}</td>
-      <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">100%</td>
-    </tr></tfoot>
-  </table>`;
-
-  return `<div class="pdf-block">
-    <h3 style="${H3}">Payment Method Split — All Branches</h3>
-    ${svg}
-  </div><div class="pdf-block">
-    <h3 style="${H3}">All Branches — Summary Table</h3>
-    ${table}
-  </div>`;
-}
-
-function buildAllBranchFullReportBlocks(){
-  const store = loadBranchSalesStore();
-  const blocks = [];
-
-  const comparisonBlock = buildBranchComparisonBlock();
-  if(comparisonBlock) blocks.push(comparisonBlock);
-
-  const summaryBlock = buildAllBranchSummaryBlock();
-  if(summaryBlock) blocks.push(summaryBlock);
-
-  BRANCH_NAMES.forEach((branch) => {
-    const records = store[branch] || [];
-    const model = buildBranchSalesModel(records);
-    // Each branch's block set already opens on its own page (branch-name
-    // cover) followed by a fresh page for its details — see
-    // buildBranchFullReportBlocks — so no extra patching is needed here.
-    const branchBlocks = buildBranchFullReportBlocks(branch, model);
-    blocks.push(...branchBlocks);
-  });
-
+  const head = `<thead><tr><th style="${R.TH}">Branch</th><th style="${R.THR}">Cash</th><th style="${R.THR}">Card</th><th style="${R.THR}">Beanz</th><th style="${R.THR}">Total</th><th style="${R.THR}">Avg / day</th><th style="${R.THR}">Share</th></tr></thead>`;
+  const foot = `<tfoot><tr><td style="${R.TF}white-space:nowrap;">Grand total</td><td style="${R.TFR}">${R.fm(g.cash)}</td><td style="${R.TFR}">${R.fm(g.card)}</td><td style="${R.TFR}">${R.fm(g.beanz)}</td><td style="${R.TFR}">${R.fm(g.total)}</td><td style="${R.TFR}">${R.fm(avgAll)}</td><td style="${R.TFR}">100%</td></tr></tfoot>`;
+  blocks.push(`<div class="pdf-block">${R.H2('Branch comparison', 'Total sales, average per day and each branch’s share of all sales.')}${R.table(head, body, foot)}</div>`);
+  // month × branch
+  const months = [...new Set(bms.flatMap(b => b.model.monthly.map(m => m.monthKey)))].sort();
+  if(months.length){
+    const val = (b, mk) => { const m = b.model.monthly.find(x => x.monthKey === mk); return m ? m.total : 0; };
+    let mb = '';
+    months.forEach((mk, i) => {
+      const row = bms.map(b => val(b, mk)), tot = row.reduce((s, v) => s + v, 0);
+      mb += `<tr style="${i % 2 ? `background:${R.C.cream2};` : ''}"><td style="${R.TD}font-weight:600;white-space:nowrap;">${escapeHTML(midMonth(mk))}</td>${row.map(v => `<td style="${R.TDR}">${v ? R.fm(v) : `<span style="color:${R.C.muted};">—</span>`}</td>`).join('')}<td style="${R.TDR}font-weight:700;">${R.fm(tot)}</td></tr>`;
+    });
+    const h = `<thead><tr><th style="${R.TH}">Month</th>${bms.map(b => `<th style="${R.THR}">${escapeHTML(b.branch.replace(' Branch', ''))}</th>`).join('')}<th style="${R.THR}">Total</th></tr></thead>`;
+    const f = `<tfoot><tr><td style="${R.TF}">Total</td>${bms.map(b => `<td style="${R.TFR}">${R.fm(b.model.totalSales)}</td>`).join('')}<td style="${R.TFR}">${R.fm(g.total)}</td></tr></tfoot>`;
+    blocks.push(`<div class="pdf-block">${R.H2('Monthly sales by branch', '')}${R.table(h, mb, f)}</div>`);
+    if(withChart && months.length >= 2){
+      blocks.push(`<div class="pdf-block">${R.H2('Sales by month — all branches', 'Each column is one month, split by branch.')}${R.columns(months.map(shortMonth), bms.map((b, i) => ({ name: b.branch.replace(' Branch', ''), color: R.BRC[i % R.BRC.length], values: months.map(mk => val(b, mk)) })))}</div>`);
+    }
+  }
+  // which day of the week sells the most — all branches together (average per day, split by branch)
+  if(withData.some(b => b.model.records.length >= 7)){
+    const ws = bms.map(b => weekdayStats(b.model.records));
+    const sums = WEEKDAYS.map((_, i) => ws.reduce((t, w) => t + w[i].avg, 0)), bi = bestIndex(sums);
+    const nonzero = sums.filter(v => v > 0), lowV = nonzero.length ? Math.min(...nonzero) : 0, lowI = sums.indexOf(lowV);
+    const sub = bi >= 0 ? `Average sale on each day of the week, all branches together. <b style="color:${R.C.gold};">${WEEKDAYS[bi]}</b> sells the most (AED ${R.fm(sums[bi])} a day${lowI >= 0 && lowI !== bi && lowV ? `, ${((sums[bi] - lowV) / lowV * 100).toFixed(0)}% more than ${WEEKDAYS[lowI]}` : ''}).` : '';
+    blocks.push(`<div class="pdf-block">${R.H2('Which day sells the most? — all branches', sub)}${R.columns(WEEKDAYS, bms.map((b, i) => ({ name: b.branch.replace(' Branch', ''), color: R.BRC[i % R.BRC.length], values: ws[i].map(x => x.avg) })), { highlight: bi })}</div>`);
+  }
   return blocks;
 }
 
+/* --- Full Detail Analysis Report: all branches --- */
+function buildAllBranchFullReportBlocks(){
+  const bms = allBranchModels(), blocks = allBranchCoverBlocks(bms, true);
+  bms.forEach(b => blocks.push(...buildBranchFullReportBlocks(b.branch, b.model)));
+  return blocks;
+}
 let currentAllBranchFullReportBuilt = false;
-
 function generateAllBranchFullReport(){
   hideOtherBranchReportSections('allBranchFullReportResults');
   document.getElementById('allBranchFullReport').innerHTML = buildAllBranchFullReportBlocks().join('');
@@ -5677,191 +5736,52 @@ function generateAllBranchFullReport(){
   currentAllBranchFullReportBuilt = true;
   document.getElementById('allBranchFullReportResults').scrollIntoView({ behavior: 'smooth' });
 }
-
 async function downloadAllBranchFullReportPDF(){
   if(!currentAllBranchFullReportBuilt){
     alert('Please click "Generate Full Analysis Report (All 4 Branches)" first.');
     return;
   }
-
   const statusEl = document.getElementById('allBranchFullReportPdfStatus');
   statusEl.textContent = 'Preparing PDF…';
-
   const page = document.getElementById('analyticsPdfPage');
-  const headerHTML = `<div class="pdf-block" id="pdfAllBranchFullHeader">
-    <div style="font-family:'Fraunces',serif;font-size:20px;font-weight:700;color:var(--coffee-deep);margin-bottom:4px;">Windmill Café &amp; Roastery LLC SPC</div>
-    <div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#000;margin-bottom:4px;">Full Detail Analysis Report — All Branches (${todayISO()})</div>
-  </div>`;
-
-  page.innerHTML = headerHTML + buildAllBranchFullReportBlocks().join('');
-  await renderPdfPageToFile(page, `Windmill_AllBranch_FullAnalysis_${todayISO()}.pdf`, statusEl);
+  page.innerHTML = RPT.pdfHeader('Sales Analysis — All Branches', `Made on ${escapeHTML(formatDueDate(todayISO()))}`) + buildAllBranchFullReportBlocks().join('');
+  await renderPdfPageToFile(page, `Windmill_AllBranch_FullAnalysis_${todayISO()}.pdf`, statusEl,
+    { footer: `Windmill Café & Roastery · Sales Analysis — All Branches · ${formatDateDMY(todayISO())}` });
 }
 
-// --- Sell Report: all 4 branches, one after another, plus a grand total ---
-// Average daily sale per branch = Total Sales ÷ Number of days with data.
-function buildAverageDailySalesBlock(){
-  const H3 = `font-family:'Fraunces',serif;font-size:16px;color:var(--coffee-deep);margin:0 0 10px;`;
-  const MTH = `text-align:left;font-size:11px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;color:var(--ink-soft);padding:8px;border-bottom:2px solid var(--rule);background:#F3ECE0;`;
-  const MTHR = `${MTH}text-align:right;`;
-  const MTD = `padding:8px;font-size:12.5px;border-bottom:1px solid var(--rule);vertical-align:middle;`;
-  const MTDR = `${MTD}text-align:right;`;
-
-  const store = loadBranchSalesStore();
-  const branchAverages = BRANCH_NAMES.map(branch => {
-    const records = store[branch] || [];
-    const model = buildBranchSalesModel(records);
-    const days = model.records.length;
-    const avgPerDay = days ? (model.totalSales / days) : 0;
-    return { branch, totalSales: model.totalSales, days, avgPerDay };
-  });
-
-  const anyData = branchAverages.some(b => b.days > 0);
-  if(!anyData) return '';
-
-  let rows = '';
-  branchAverages.forEach(b => {
-    rows += `<tr>
-      <td style="${MTD}">${escapeHTML(b.branch)}</td>
-      <td style="${MTDR}">${formatAmount(b.totalSales)}</td>
-      <td style="${MTDR}">${b.days}</td>
-      <td style="${MTDR}font-weight:700;">${b.days ? formatAmount(b.avgPerDay) : '—'}</td>
-    </tr>`;
-  });
-  const table = `<table style="width:100%;border-collapse:collapse;table-layout:fixed;">
-    <colgroup><col style="width:34%;"><col style="width:22%;"><col style="width:20%;"><col style="width:24%;"></colgroup>
-    <thead><tr><th style="${MTH}">Branch</th><th style="${MTHR}">Total Sales</th><th style="${MTHR}">Days</th><th style="${MTHR}">Avg. Sale / Day</th></tr></thead>
-    <tbody>${rows}</tbody>
-  </table>`;
-
-  return `<div class="pdf-block">
-    <h3 style="${H3}">Average Daily Sales by Branch</h3>
-    ${table}
-  </div>`;
-}
-
+/* --- Sell Report: all branches — cover, then each branch's daily sales, then the grand total --- */
 function buildAllBranchSellReportBlocks(){
-  const H3 = `font-family:'Fraunces',serif;font-size:16px;color:var(--coffee-deep);margin:0 0 10px;`;
-  const P = `font-size:12.5px;line-height:1.6;margin:0 0 8px;`;
-  const MTH = `text-align:left;font-size:11px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;color:var(--ink-soft);padding:8px;border-bottom:2px solid var(--rule);background:#F3ECE0;`;
-  const MTHR = `${MTH}text-align:right;`;
-  const MTD = `padding:8px;font-size:12.5px;border-bottom:1px solid var(--rule);vertical-align:middle;`;
-  const MTDR = `${MTD}text-align:right;`;
-
-  const store = loadBranchSalesStore();
-  const blocks = [];
-  blocks.push(`<div class="pdf-block"><h3 style="${H3}">Sell Report — All Branches</h3></div>`);
-
-  const comparisonBlock = buildBranchComparisonBlock();
-  if(comparisonBlock) blocks.push(comparisonBlock);
-
-  const summaryBlock = buildAllBranchSummaryBlock();
-  if(summaryBlock) blocks.push(summaryBlock);
-
-  const avgDailyBlock = buildAverageDailySalesBlock();
-  if(avgDailyBlock) blocks.push(avgDailyBlock);
-
-  let grandCash = 0, grandCard = 0, grandBeanz = 0, grandTotal = 0;
-
-  BRANCH_NAMES.forEach(branch => {
-    const records = store[branch] || [];
-    const model = buildBranchSalesModel(records);
-    grandCash += model.totalCash; grandCard += model.totalCard; grandBeanz += model.totalBeanz; grandTotal += model.totalSales;
-
-    // Each branch's section always starts on a fresh page, but the name and
-    // period line stay in the SAME block so the page fills up with the
-    // table right after, instead of leaving the heading alone on the page.
-    if(!records.length){
-      blocks.push(`<div class="pdf-block" data-page-break="true"><h3 style="${H3}">${escapeHTML(branch)}</h3><p style="${P}color:var(--ink-soft);">No data saved for this branch yet.</p></div>`);
-      return;
-    }
-    const rangeText = model.dateRange ? `${formatDateDMY(model.dateRange.from)} to ${formatDateDMY(model.dateRange.to)}` : '';
-    blocks.push(`<div class="pdf-block" data-page-break="true"><h3 style="${H3}">${escapeHTML(branch)}</h3><p style="${P}color:var(--ink-soft);">Period: ${escapeHTML(rangeText)} · ${model.records.length} day(s)</p></div>`);
-
-    // Day-by-day table for this branch, chunked so PDF page breaks fall between rows.
-    const CHUNK_SIZE = 24;
-    for(let i = 0; i < model.records.length; i += CHUNK_SIZE){
-      const chunk = model.records.slice(i, i + CHUNK_SIZE);
-      const isLast = (i + CHUNK_SIZE) >= model.records.length;
-
-      let dt = `<table style="width:100%;border-collapse:collapse;table-layout:fixed;">
-        <colgroup><col style="width:20%;"><col style="width:20%;"><col style="width:20%;"><col style="width:20%;"><col style="width:20%;"></colgroup>
-        <thead><tr><th style="${MTH}">Date</th><th style="${MTHR}">Cash</th><th style="${MTHR}">Card</th><th style="${MTHR}">Beanz</th><th style="${MTHR}">Total</th></tr></thead>
-        <tbody>`;
-      chunk.forEach(r => {
-        dt += `<tr>
-          <td style="${MTD}">${escapeHTML(formatDateDMY(r.date))}</td>
-          <td style="${MTDR}">${formatAmount(r.cash)}</td>
-          <td style="${MTDR}">${formatAmount(r.card)}</td>
-          <td style="${MTDR}">${formatAmount(r.beanz)}</td>
-          <td style="${MTDR}">${formatAmount(r.total)}</td>
-        </tr>`;
-      });
-      dt += `</tbody>`;
-      if(isLast){
-        dt += `<tfoot><tr>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;border-top:2px solid var(--rule);">Branch Total</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(model.totalCash)}</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(model.totalCard)}</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(model.totalBeanz)}</td>
-          <td style="padding:10px 8px;font-size:12.5px;font-weight:700;text-align:right;border-top:2px solid var(--rule);">${formatAmount(model.totalSales)}</td>
-        </tr></tfoot>`;
-      }
-      dt += `</table>`;
-      blocks.push(`<div class="pdf-block">${dt}</div>`);
-    }
-
-    // Share row (Cash/Card/Beanz % of this branch's total) shown separately below the daily table.
-    let shareTable = `<table style="width:100%;border-collapse:collapse;table-layout:fixed;">
-      <colgroup><col style="width:20%;"><col style="width:20%;"><col style="width:20%;"><col style="width:20%;"><col style="width:20%;"></colgroup>
-      <tbody>
-        <tr>
-          <td style="${MTD}">Share of Total</td>
-          <td style="${MTDR}">${model.cashPct.toFixed(1)}%</td>
-          <td style="${MTDR}">${model.cardPct.toFixed(1)}%</td>
-          <td style="${MTDR}">${model.beanzPct.toFixed(1)}%</td>
-          <td style="${MTDR}">100%</td>
-        </tr>
-      </tbody>
-    </table>`;
-    blocks.push(`<div class="pdf-block">${shareTable}</div>`);
+  const R = RPT, bms = allBranchModels(), blocks = allBranchCoverBlocks(bms, false);
+  bms.forEach(b => {
+    const m = b.model, x = branchExtras(m);
+    if(!m.records.length){ blocks.push(`<div class="pdf-block" data-page-break="true">${R.band(escapeHTML(b.branch), '', 'No data saved for this branch yet')}</div>`); return; }
+    // the branch heading sits on top of its first month, so no page is left almost empty
+    const head = `${R.band(escapeHTML(b.branch), `AED ${R.fm(m.totalSales)}`, `${escapeHTML(branchRangeText(m))} · ${x.days} day${x.days !== 1 ? 's' : ''} · avg AED ${R.fm(x.avg)} / day`)}${R.splitBar(paySplitParts(m.totalCash, m.totalCard, m.totalBeanz))}<div style="height:12px;"></div>`;
+    blocks.push(...branchDailyBlocks(m, { prefix: head, pageBreak: true }));
   });
-
-  let gt = `<h3 style="${H3}">Grand Total — All Branches</h3>`;
-  gt += `<table style="width:100%;border-collapse:collapse;table-layout:fixed;">
-    <colgroup><col style="width:20%;"><col style="width:20%;"><col style="width:20%;"><col style="width:20%;"><col style="width:20%;"></colgroup>
-    <thead><tr><th style="${MTH}">Metric</th><th style="${MTHR}">Cash</th><th style="${MTHR}">Card</th><th style="${MTHR}">Beanz</th><th style="${MTHR}">Total</th></tr></thead>
-    <tbody><tr>
-      <td style="${MTD}">Sales</td>
-      <td style="${MTDR}">${formatAmount(grandCash)}</td>
-      <td style="${MTDR}">${formatAmount(grandCard)}</td>
-      <td style="${MTDR}">${formatAmount(grandBeanz)}</td>
-      <td style="${MTDR}font-weight:700;">${formatAmount(grandTotal)}</td>
-    </tr></tbody>
-  </table>`;
-  blocks.push(`<div class="pdf-block">${gt}</div>`);
-
+  const g = bms.reduce((a, b) => ({ cash: a.cash + b.model.totalCash, card: a.card + b.model.totalCard, beanz: a.beanz + b.model.totalBeanz, total: a.total + b.model.totalSales }), { cash:0, card:0, beanz:0, total:0 });
+  if(g.total){
+    const pc = v => (v / g.total * 100).toFixed(1) + '%';
+    const head = `<thead><tr><th style="${R.TH}"></th><th style="${R.THR}">Cash</th><th style="${R.THR}">Card</th><th style="${R.THR}">Beanz</th><th style="${R.THR}">Total</th></tr></thead>`;
+    const body = `<tr><td style="${R.TD}font-weight:600;">Sales (AED)</td><td style="${R.TDR}">${R.fm(g.cash)}</td><td style="${R.TDR}">${R.fm(g.card)}</td><td style="${R.TDR}">${R.fm(g.beanz)}</td><td style="${R.TDR}font-weight:700;">${R.fm(g.total)}</td></tr>
+      <tr style="background:${R.C.cream2};"><td style="${R.TD}font-weight:600;">Share</td><td style="${R.TDR}">${pc(g.cash)}</td><td style="${R.TDR}">${pc(g.card)}</td><td style="${R.TDR}">${pc(g.beanz)}</td><td style="${R.TDR}">100%</td></tr>`;
+    blocks.push(`<div class="pdf-block">${R.band('Grand total — all branches', `AED ${R.fm(g.total)}`, '')}${R.table(head, body)}</div>`);
+  }
   return blocks;
 }
-
 function generateAllBranchSellReport(){
   hideOtherBranchReportSections('allBranchSellReportResults');
   document.getElementById('allBranchSellReport').innerHTML = buildAllBranchSellReportBlocks().join('');
   document.getElementById('allBranchSellReportResults').style.display = '';
   document.getElementById('allBranchSellReportResults').scrollIntoView({ behavior: 'smooth' });
 }
-
 async function downloadAllBranchSellReportPDF(){
   const statusEl = document.getElementById('allBranchSellReportPdfStatus');
   statusEl.textContent = 'Preparing PDF…';
-
   const page = document.getElementById('analyticsPdfPage');
-  const headerHTML = `<div class="pdf-block" id="pdfAllBranchHeader">
-    <div style="font-family:'Fraunces',serif;font-size:20px;font-weight:700;color:var(--coffee-deep);margin-bottom:4px;">Windmill Café &amp; Roastery LLC SPC</div>
-    <div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#000;margin-bottom:4px;">Sell Report — All Branches (${todayISO()})</div>
-  </div>`;
-
-  page.innerHTML = headerHTML + buildAllBranchSellReportBlocks().join('');
-  await renderPdfPageToFile(page, `Windmill_AllBranch_SellReport_${todayISO()}.pdf`, statusEl);
+  page.innerHTML = RPT.pdfHeader('Sell Report — All Branches', `Made on ${escapeHTML(formatDueDate(todayISO()))}`) + buildAllBranchSellReportBlocks().join('');
+  await renderPdfPageToFile(page, `Windmill_AllBranch_SellReport_${todayISO()}.pdf`, statusEl,
+    { footer: `Windmill Café & Roastery · Sell Report — All Branches · ${formatDateDMY(todayISO())}` });
 }
 
 // Transactions panel stays hidden until a row is added (via Paste & Auto-fill or manually)
@@ -7140,11 +7060,14 @@ function printOldBalances(){
 })();
 
 // ---------- BACKUP / RESTORE (everything this app saves in the browser) ----------
+/* FIX: only THIS app's data goes in a backup (the other Windmill apps on the same
+   web address — e.g. the Orders app's login — were being copied in and restored too) */
+function isOwnBackupKey(k){ return /^windmill[A-Z]/.test(k) && !OTHER_APP_KEY.test(k) && !/^windmill(AppUnlocked|CloudKey|PwVerifier)_/.test(k); }
 function downloadBackup(){
   const data = {};
   for(let i = 0; i < localStorage.length; i++){
     const k = localStorage.key(i);
-    if(/^windmill/i.test(k)) data[k] = localStorage.getItem(k);
+    if(isOwnBackupKey(k)) data[k] = localStorage.getItem(k);
   }
   const blob = new Blob([JSON.stringify({ app: 'Windmill SOA Generator', savedAt: new Date().toISOString(), data }, null, 1)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -7160,8 +7083,13 @@ function restoreBackup(file){
     let obj;
     try{ obj = JSON.parse(reader.result); } catch(e){ alert('This file is not a valid backup.'); return; }
     if(!obj || obj.app !== 'Windmill SOA Generator' || !obj.data){ alert('This file is not a Windmill SOA Generator backup.'); return; }
-    const keys = Object.keys(obj.data).filter(k => /^windmill/i.test(k));
-    if(!confirm(`Restore ${keys.length} item(s) from the backup made on ${new Date(obj.savedAt).toLocaleString()}?\n\nThe saved data on this computer will be replaced.`)) return;
+    const keys = Object.keys(obj.data).filter(isOwnBackupKey);
+    const onCloud = !!(cloud.on && cloudConfig());
+    // FIX: the message said "this computer" — with the cloud on, it changes EVERY computer and phone
+    if(!confirm(`Restore ${keys.length} item(s) from the backup made on ${new Date(obj.savedAt).toLocaleString()}?\n\n`
+      + (onCloud ? '⚠ The cloud is on: the data on EVERY computer and phone will be replaced with the backup. Anything added after this backup was made will be removed.'
+                 : 'The saved data on this computer will be replaced.'))) return;
+    if(onCloud && !confirm('Are you sure? This changes the data for everyone. (Tip: press "Download Backup" first to keep a copy of the data as it is now.)')) return;
     keys.forEach(k => { try{ localStorage.setItem(k, obj.data[k]); } catch(e){} });
     alert('Backup restored. The page will now reload.');
     cloudFlushNow().then(() => location.reload(), () => location.reload());
